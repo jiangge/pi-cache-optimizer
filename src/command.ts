@@ -18,7 +18,7 @@ import { isPiVersionAtLeast } from "./cache-warming.ts";
 import { HOST_PI_VERSION } from "./host-pi.ts";
 import { buildModelsJsonLintDoctorLines, buildModelsJsonTypoHintLines } from "./models-json-lint.ts";
 import { applyPromptCacheKeyConfigFix, isActionablePromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceiptSnapshot, rollbackPromptCacheKeyConfig } from "./prompt-cache-key-config.ts";
-import { getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyOmittedForModel } from "./request-payload.ts";
+import { getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, isPromptCacheKeyOmittedForModel } from "./request-payload.ts";
 import { describeNativeVirtualRouteNote, resolveRouteModel } from "./routing.ts";
 import { buildAllStatsOutput, buildContributorsStatsOutput, buildSessionStatsOutput } from "./stats-report.ts";
 import { type FixSuggestion } from "./fix-types.ts";
@@ -426,6 +426,12 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           if (getPromptCacheKeyMode(model) === "disabled" && isPiVersionAtLeast(HOST_PI_VERSION, PROMPT_CACHE_KEY_MODE_SINCE) === true) {
             cmdCtx.ui.notify(`✅ prompt_cache_key is already omitted for "${modelKey(model)}": its compat.promptCacheKeyMode is "disabled" (Pi 1.5.1+), and this extension does not add the key back. No changes were made.`, "info");
             return;
+          }
+          // models.json says "disabled" but Pi's runtime model does not: Pi drops
+          // provider/models[] compat for models an extension provider defines,
+          // so Pi itself may still send the key. Say so, then offer the omit rule.
+          if (isPromptCacheKeyDisabledInModelsJson(model) && isPiVersionAtLeast(HOST_PI_VERSION, PROMPT_CACHE_KEY_MODE_SINCE) === true) {
+            cmdCtx.ui.notify(`ℹ️ models.json sets compat.promptCacheKeyMode to "disabled" for "${modelKey(model)}", but Pi's model does not carry it (Pi applies only modelOverrides compat to models an extension provider defines), so Pi may still send prompt_cache_key. Move the setting to modelOverrides["${model.id}"].compat, or continue with this extension's omit rule.`, "info");
           }
           if (!cmdCtx.hasUI) {
             cmdCtx.ui.notify(

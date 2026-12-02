@@ -9,12 +9,13 @@ Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/
 
 ### Fixed
 
-- `compat.promptCacheKeyMode: "disabled"` set in `models.json` is now honored even when a provider extension supplies the model without it, so the extension no longer adds `prompt_cache_key` there. A mode other than `"auto"` or `"enabled"` from an extension provider is treated like `"disabled"`, as Pi itself does.
+- `compat.promptCacheKeyMode: "disabled"` set in `models.json` now also stops this extension from adding its own `prompt_cache_key` when a provider extension supplies the model without it. Pi itself may still send a key for such a model, because it applies only `modelOverrides` compat to models an extension provider defines; `/cache-optimizer fix prompt-cache-key` now says so instead of reporting the key as already omitted. A mode other than `"auto"` or `"enabled"` from an extension provider is treated like `"disabled"`, as Pi does.
 - Native virtual models: same-id providers are compared on the final `prompt_cache_key` action, so providers that all omit the key, or a mode difference while the cache-key fallback is off, no longer make the extension skip its other request changes.
-- On Pi 1.6.1+, a rate-limited or server-error attempt that Pi retries no longer uses up the request's identity, so a later error notice and `/cache-optimizer fix` name the right model.
+- On Pi 1.6.1+, a rate-limited or server-error response that Pi retries (when `retry.provider.maxRetries` is set) no longer uses up the request's identity, so a later error notice and `/cache-optimizer fix` name the right model.
 
 ### Changed
 
+- On Pi 1.6.1+, HTTP error diagnostics (`prompt_cache_key` or retention rejected with 400, proxy blocking with 403) also run for OpenAI-compatible providers, because Pi now reports their error responses to extensions. A 403 with a JSON body (for example no balance or a model not allowed) no longer triggers the advice about proxies blocking the OpenAI SDK's User-Agent.
 - Validated against Pi 1.7.0. `compat.supportsReasoningReplay` is now a known `models.json` key.
 
 ## [2.10.9] - 2026-11-26

@@ -26,7 +26,7 @@ import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACH
 import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
 import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
-import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
+import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
 import { PI_CACHE_HINTS_SYMBOL, PI_ROUTING_REGISTRY_SYMBOL, type PiCacheHintsInput, type PiCacheHintsOutput, applyConfiguredTransportToModel, canRewriteNativeVirtualPrompt, describeNativeVirtualRouteNote, ensureRoutingRegistry, findModelInRegistry, findNativeVirtualDispatches, getProtocolGlobal, getProviderPayloadModelId, getRoutingRegistry, hashSessionId, installCacheHintsService, nativeVirtualDispatchFromMessage, nativeVirtualDispatchToModel, parseRouteSnapshot, resolveActiveRouteSnapshot, resolveNativeVirtualRequestModel, resolveNativeVirtualRouteModel, resolveRouteModel, routeSnapshotToPiModel, sessionHashFromContext } from "./src/routing.ts";
 import { CONFIG_RECEIPT_PATH, applyPromptCacheKeyConfigFix, configReceiptBackupPath, parsePromptCacheKeyConfigReceipt, rollbackPromptCacheKeyConfig, writePromptCacheKeyConfigReceipt } from "./src/prompt-cache-key-config.ts";
 import { buildDeepSeekCompatSuggestion, buildDeepSeekCompatWarningText, buildModelCompatOverride, buildOpenAIProxyCompatWarningText, buildProviderCompatOverride, buildSafeOpenAIProxyCompatSuggestion, describeMissingAdaptiveThinkingCompat, describeMissingCacheCompatForModel, describeMissingDeepSeekCompat, describeMissingOpenAICompatibleProxyCompat, getAgentDirDisplayPath, getModelsJsonDisplayPath, isAdaptiveThinkingCompatApplicable, isDeepSeekWireCompatApplicable } from "./src/compat-advice.ts";
@@ -41,7 +41,7 @@ import { type PiCacheHintSnapshot, getCacheHintsService, getSessionPromptCacheKe
 import { isActionablePromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceiptSnapshot } from "./src/prompt-cache-key-config.ts";
 import { formatOptimizerRuntimeMode, getOptimizerRuntimeModeLines, readPersistedFooterMode } from "./src/config.ts";
 import { getCacheOptimizerArgumentCompletions } from "./src/command-completion.ts";
-import { MAX_PROVIDER_REQUEST_STATES, isRetryableProviderStatus, pruneProviderRequestStates, snapshotProviderRequestModel } from "./src/request-state.ts";
+import { MAX_PROVIDER_REQUEST_STATES, RETRY_PENDING_WINDOW_MS, isAwaitingProviderResponse, isJsonContentType, isRetryableProviderStatus, pruneProviderRequestStates, snapshotProviderRequestModel } from "./src/request-state.ts";
 import { NO_PROMPT_REWRITE_ENV } from "./src/config.ts";
 import { createCacheOptimizerCommandHandler } from "./src/command.ts";
 import { type ProviderRequestState } from "./src/request-state.ts";
@@ -184,6 +184,11 @@ export const __internals_for_tests = {
   shouldInjectOpenAIPromptCacheKey,
   shouldInjectOpenAIPromptCacheKeyForModel,
   isRetryableProviderStatus,
+  isAwaitingProviderResponse,
+  RETRY_PENDING_WINDOW_MS,
+  isJsonContentType,
+  getPromptCacheKeyMode,
+  isPromptCacheKeyDisabledInModelsJson,
   isOpenAICompatibleApi,
   isAnthropicMessagesApi,
   isOpenAICompatibleProxyApi,
@@ -2064,7 +2069,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("after_provider_response", async (event, ctx) => {
-    const pendingStates = providerRequestStates.filter((state) => !state.responseReceived);
+    const now = Date.now();
+    const pendingStates = providerRequestStates.filter((state) => isAwaitingProviderResponse(state, now));
     let responseState: ProviderRequestState | undefined;
     if (pendingStates.length === 1) {
       responseState = pendingStates[0];
@@ -2085,7 +2091,10 @@ export default function (pi: ExtensionAPI) {
     // retried attempt, while before_provider_request fired once. A retryable
     // error is not the request's last response: keep its record pending so the
     // retry's response (and a concurrent request's) still correlates exactly.
-    if (responseState && !isRetryableProviderStatus(event.status, event.headers)) responseState.responseReceived = true;
+    if (responseState) {
+      if (isRetryableProviderStatus(event.status, event.headers)) responseState.retryableErrorAt = now;
+      else responseState.responseReceived = true;
+    }
     // A native virtual request whose physical provider could not be pinned
     // records no model-scoped header evidence; finalized assistant messages
     // still carry exact provider/model identity.
@@ -2117,7 +2126,7 @@ export default function (pi: ExtensionAPI) {
       if (!warnedPromptCacheKeyRejectedModels.has(key)) {
         warnedPromptCacheKeyRejectedModels.add(key);
         ctx.ui.notify(
-          `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair (on Pi 1.5.1+ you can instead set compat.promptCacheKeyMode to \"disabled\" for this model in models.json). No configuration was changed automatically.`,
+          `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair (on Pi 1.5.1+ you can instead set compat.promptCacheKeyMode to \"disabled\" for this model in models.json modelOverrides). No configuration was changed automatically.`,
           "warning",
         );
       }
@@ -2166,7 +2175,10 @@ export default function (pi: ExtensionAPI) {
       // default request fingerprint (User-Agent: OpenAI/JS ... or
       // X-Stainless-* headers). This is provider-specific; do NOT auto-fix by
       // writing a User-Agent because the right value depends on the endpoint.
-      if (isOpenAISdkHeader403Applicable(model)) {
+      // An API-level 403 (JSON body: no balance, model not allowed) is not a
+      // WAF block page. Pi 1.6.1+ reports error responses from every
+      // OpenAI-compatible endpoint, so this filter keeps the advice precise.
+      if (isOpenAISdkHeader403Applicable(model) && !isJsonContentType(event.headers)) {
         openAISdkHeader403Models.add(key403);
         if (warnedOpenAISdkHeader403Models.has(key403)) return;
         warnedOpenAISdkHeader403Models.add(key403);
@@ -2245,7 +2257,7 @@ export default function (pi: ExtensionAPI) {
         if (!warnedPromptCacheKeyRejectedModels.has(key)) {
           warnedPromptCacheKeyRejectedModels.add(key);
           ctx.ui.notify(
-            `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair (on Pi 1.5.1+ you can instead set compat.promptCacheKeyMode to \"disabled\" for this model in models.json). No configuration was changed automatically.`,
+            `⚠️ ${LOG_PREFIX}: ${key} rejected prompt_cache_key. Run /cache-optimizer fix to review a precise model-scoped repair (on Pi 1.5.1+ you can instead set compat.promptCacheKeyMode to \"disabled\" for this model in models.json modelOverrides). No configuration was changed automatically.`,
             "warning",
           );
         }

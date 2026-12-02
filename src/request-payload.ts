@@ -3,7 +3,6 @@ import { type PiModel, type UnknownRecord, asRecord, isNonEmptyString, lower } f
 import { type CacheCompat, getEffectiveCompatSources, resolveEffectiveCompatFromConfig } from "./compat-config.ts";
 import { type PersistedCacheOptimizerConfig, type PersistedCacheOptimizerConfigV3, persistedCacheOptimizerConfig, runtimeOptimizerEnabled } from "./config.ts";
 import { getAssistantRecord, isOfficialOpenAIBaseUrl, isOpenAICompatibleProxyApi, modelKey, readEffectiveCompatConfig } from "./model-identity.ts";
-import { resolveExplicitCompatValue } from "./models-json-fix.ts";
 
 export const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64;
 
@@ -99,23 +98,35 @@ export function addEffectiveSessionAffinityHeaders(
   return changed;
 }
 
-/**
- * Pi 1.5.1+ `compat.promptCacheKeyMode` for a model. A value set in models.json
- * (modelOverrides > models[] > provider compat) wins over the runtime model's
- * compat, so an explicit "disabled" survives a provider extension that rebuilds
- * the model without it. Pi's transport reads `compat.promptCacheKeyMode ?? "auto"`
- * and sends no key for any value other than "auto" or "enabled", so an unknown
- * value (possible only from extension-registered providers; models.json is
- * schema-validated) is reported as "disabled". null and absent mean unset.
- */
-export function getPromptCacheKeyMode(model: PiModel | undefined): "auto" | "enabled" | "disabled" | undefined {
-  if (!model) return undefined;
-  const configured = resolveExplicitCompatValue(readEffectiveCompatConfig(), model.provider, model.id, "promptCacheKeyMode");
-  const mode = configured !== undefined
-    ? configured.value
-    : asRecord(asRecord(model as unknown)?.compat)?.promptCacheKeyMode;
+function normalizePromptCacheKeyMode(mode: unknown): "auto" | "enabled" | "disabled" | undefined {
+  // Pi's transport reads `compat.promptCacheKeyMode ?? "auto"` and sends no key
+  // for any value other than "auto" or "enabled"; models.json is
+  // schema-validated, so only an extension provider can supply another value.
   if (mode === undefined || mode === null) return undefined;
   return mode === "auto" || mode === "enabled" ? mode : "disabled";
+}
+
+/**
+ * Pi 1.5.1+ `compat.promptCacheKeyMode` as Pi's transport sees it: the runtime
+ * model's compat, into which Pi already merged models.json (provider compat and
+ * models[] for models.json models, modelOverrides for every model).
+ */
+export function getPromptCacheKeyMode(model: PiModel | undefined): "auto" | "enabled" | "disabled" | undefined {
+  return normalizePromptCacheKeyMode(asRecord(asRecord(model as unknown)?.compat)?.promptCacheKeyMode);
+}
+
+/**
+ * "disabled" set in models.json (modelOverrides > models[] > provider compat)
+ * for this provider/model. Pi drops provider and models[] compat for models an
+ * extension provider defines, so this can hold while getPromptCacheKeyMode does not.
+ */
+export function isPromptCacheKeyDisabledInModelsJson(model: PiModel | undefined): boolean {
+  if (!model) return false;
+  const layers = getEffectiveCompatSources(model, readEffectiveCompatConfig())
+    .filter(({ source }) => source !== "runtime")
+    .reverse();
+  const configured = layers.find(({ compat }) => Object.prototype.hasOwnProperty.call(compat, "promptCacheKeyMode"));
+  return configured !== undefined && normalizePromptCacheKeyMode(configured.compat.promptCacheKeyMode) === "disabled";
 }
 
 export function shouldInjectOpenAIPromptCacheKeyForModel(model: PiModel | undefined): boolean {
@@ -123,9 +134,10 @@ export function shouldInjectOpenAIPromptCacheKeyForModel(model: PiModel | undefi
   // extension's fallback limited to openai-completions proxies, where Pi's
   // provider extensions may not supply the session key.
   if (!isOpenAICompatibleProxyApi(model?.api)) return false;
-  // Pi 1.5.1+: compat.promptCacheKeyMode "disabled" is the user's explicit
-  // choice for an endpoint that rejects the key; never put it back.
-  return getPromptCacheKeyMode(model) !== "disabled";
+  // Pi 1.5.1+: "disabled" is the user's explicit choice for an endpoint that
+  // rejects the key; never put it back. models.json may only add that
+  // restriction, never lift a runtime "disabled".
+  return getPromptCacheKeyMode(model) !== "disabled" && !isPromptCacheKeyDisabledInModelsJson(model);
 }
 
 export function isPromptCacheKeyOmittedForModel(model: PiModel | undefined, config: PersistedCacheOptimizerConfig | PersistedCacheOptimizerConfigV3 = persistedCacheOptimizerConfig): boolean {

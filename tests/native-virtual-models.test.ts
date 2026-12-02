@@ -565,6 +565,100 @@ describe("native virtual model hooks", () => {
     assert.equal(t.isRetryableProviderStatus(400, {}), false);
   });
 
+  test("models.json may add a promptCacheKeyMode restriction but never lift a runtime \"disabled\" (2.10.10 review M1/M2)", async () => {
+    const { hooks, commands } = setup();
+    const selected = virtualModel();
+    const modelsPath = join(agentDir, "models.json");
+    const send = async (available: TestModel[]) => {
+      const payload = { model: "shared-chat", messages: [] };
+      const result = await hooks.get("before_provider_request")!({ payload }, context(selected, { available }));
+      return (result ?? payload) as Record<string, unknown>;
+    };
+    // Extension provider says "disabled"; models.json provider layer says "enabled" (Pi drops it for extension models).
+    await writeFile(modelsPath, JSON.stringify({ providers: { "proxy-b": { compat: { promptCacheKeyMode: "enabled" } } } }));
+    try {
+      const runtimeDisabledB = physical("proxy-b", "shared-chat", { compat: { promptCacheKeyMode: "disabled" } });
+      const enabledA = physical("proxy-a", "shared-chat", { compat: { promptCacheKeyMode: "enabled" } });
+      assert.equal(t.shouldInjectOpenAIPromptCacheKeyForModel(runtimeDisabledB), false);
+      assert.equal((await send([runtimeDisabledB])).prompt_cache_key, undefined);
+      assert.equal((await send([enabledA, runtimeDisabledB])).prompt_cache_key, undefined);
+    } finally {
+      await rm(modelsPath, { force: true });
+    }
+
+    // "disabled" only in models.json for an extension-defined model: Pi may still
+    // send the key, so the fix command must not claim it is already omitted.
+    await writeFile(modelsPath, JSON.stringify({ providers: { "proxy-b": { compat: { promptCacheKeyMode: "disabled" } } } }));
+    try {
+      const runtimeB = physical("proxy-b", "shared-chat", { compat: {} });
+      assert.equal(t.getPromptCacheKeyMode(runtimeB), undefined);
+      assert.equal(t.isPromptCacheKeyDisabledInModelsJson(runtimeB), true);
+      const notifications: string[] = [];
+      const ctx = { ...context(runtimeB, {}, { notifications }), hasUI: false };
+      await commands.get("cache-optimizer")!.handler("fix prompt-cache-key", ctx);
+      const text = notifications.join("\n");
+      assert.doesNotMatch(text, /already omitted/);
+      assert.match(text, /modelOverrides\["shared-chat"\]\.compat/);
+      assert.match(text, /Non-interactive terminal/);
+
+      // A runtime "disabled" (what Pi's transport reads) is still reported as already omitted.
+      const disabledNotifications: string[] = [];
+      const runtimeDisabled = physical("proxy-b", "shared-chat", { compat: { promptCacheKeyMode: "disabled" } });
+      await commands.get("cache-optimizer")!.handler("fix prompt-cache-key", { ...context(runtimeDisabled, {}, { notifications: disabledNotifications }), hasUI: false });
+      assert.match(disabledNotifications.join("\n"), /already omitted/);
+    } finally {
+      await rm(modelsPath, { force: true });
+    }
+  });
+
+  test("a final retryable error stops holding correlation after the retry window (2.10.10 review L1)", async () => {
+    const { hooks } = setup();
+    const warmed = physical("proxy-a", "chat-a");
+    const next = physical("proxy-b", "chat-b");
+    const notifications: string[] = [];
+    const realNow = Date.now;
+    let now = realNow();
+    Date.now = () => now;
+    try {
+      // A cache-warming request ends in a final 429 and never gets message_end.
+      await hooks.get("before_provider_request")!({ payload: { model: "chat-a", messages: [] } }, context(warmed));
+      await hooks.get("after_provider_response")!({ status: 429, headers: {} }, context(warmed));
+      now += t.RETRY_PENDING_WINDOW_MS + 1;
+      await hooks.get("before_provider_request")!({ payload: { model: "chat-b", messages: [] } }, context(next));
+      await hooks.get("after_provider_response")!(
+        { status: 400, headers: { "x-error": "Unsupported parameter: prompt_cache_key" } },
+        context(next, {}, { notifications }),
+      );
+      assert.ok(notifications.some((text) => text.includes("proxy-b/chat-b") && text.includes("prompt_cache_key")), notifications.join("\n"));
+    } finally {
+      Date.now = realNow;
+    }
+    assert.equal(t.isAwaitingProviderResponse({ responseReceived: false }, 0), true);
+    assert.equal(t.isAwaitingProviderResponse({ responseReceived: true }, 0), false);
+    assert.equal(t.isAwaitingProviderResponse({ responseReceived: false, retryableErrorAt: 0 }, t.RETRY_PENDING_WINDOW_MS), true);
+    assert.equal(t.isAwaitingProviderResponse({ responseReceived: false, retryableErrorAt: 0 }, t.RETRY_PENDING_WINDOW_MS + 1), false);
+    for (const status of [408, 409, 429, 500, 529, 599]) assert.equal(t.isRetryableProviderStatus(status, {}), true, String(status));
+    for (const status of [400, 401, 403, 404, 422]) assert.equal(t.isRetryableProviderStatus(status, {}), false, String(status));
+    assert.equal(t.isRetryableProviderStatus(undefined, {}), false);
+    assert.equal(t.isRetryableProviderStatus(429, undefined), true);
+  });
+
+  test("an API-level JSON 403 does not trigger the SDK-header WAF advice (Pi 1.6.1+)", async () => {
+    const { hooks } = setup();
+    const proxy = physical("waf-proxy", "chat-w", { baseUrl: "https://api.waf-proxy.example/v1" });
+    assert.equal(t.isOpenAISdkHeader403Applicable(proxy), true);
+    const fire = async (headers: Record<string, string>) => {
+      const notifications: string[] = [];
+      await hooks.get("before_provider_request")!({ payload: { model: "chat-w", messages: [] } }, context(proxy));
+      await hooks.get("after_provider_response")!({ status: 403, headers }, context(proxy, {}, { notifications }));
+      return notifications.join("\n");
+    };
+    assert.doesNotMatch(await fire({ "Content-Type": "application/json; charset=utf-8" }), /User-Agent/);
+    assert.match(await fire({ "content-type": "text/html" }), /User-Agent/);
+    assert.equal(t.isJsonContentType({ "content-type": "application/problem+json" }), true);
+    assert.equal(t.isJsonContentType({ "content-type": "text/html" }), false);
+  });
+
   test("session-affinity header bridge fails closed for native virtual selections", async () => {
     const modelsPath = join(agentDir, "models.json");
     await writeFile(modelsPath, JSON.stringify({ providers: { proxy: { compat: { sendSessionAffinityHeaders: true } } } }));

@@ -96,6 +96,8 @@ export type ProviderRequestState = {
   /** Whether that selection routed to a physical model for this request. */
   virtualSelection: boolean;
   responseReceived: boolean;
+  /** Date.now() of the latest retryable error response, while the record waits for a retry. */
+  retryableErrorAt?: number;
   correlationAmbiguous: boolean;
   // A native virtual request whose dispatched id matched several providers.
   identityAmbiguous?: boolean;
@@ -104,7 +106,9 @@ export type ProviderRequestState = {
 /**
  * Whether Pi may retry a provider response with this status: mirrors pi-ai's
  * retryProviderRequest policy (x-should-retry wins, else 408, 409, 429, 5xx).
- * Pi 1.6.1+ reports each such attempt through after_provider_response.
+ * Pi 1.6.1+ reports each such attempt through after_provider_response. Pi
+ * retries only when `retry.provider.maxRetries` is above zero (unset by
+ * default), so such a response is often final: see RETRY_PENDING_WINDOW_MS.
  */
 export function isRetryableProviderStatus(status: unknown, headers: unknown): boolean {
   if (typeof status !== "number") return false;
@@ -118,4 +122,30 @@ export function isRetryableProviderStatus(status: unknown, headers: unknown): bo
   if (shouldRetry === "true") return true;
   if (shouldRetry === "false") return false;
   return status === 408 || status === 409 || status === 429 || status >= 500;
+}
+
+/**
+ * How long a request record that got a retryable error keeps waiting for the
+ * retry's response: pi-ai caps a server-requested delay at 60s by default and
+ * its backoff at 8s. After that the error was final (Pi did not retry, as by
+ * default, or a cache-warming request that has no message_end), and the
+ * record no longer takes part in response correlation.
+ */
+export const RETRY_PENDING_WINDOW_MS = 75_000;
+
+export function isAwaitingProviderResponse(
+  state: { responseReceived: boolean; retryableErrorAt?: number },
+  now: number,
+): boolean {
+  if (state.responseReceived) return false;
+  return state.retryableErrorAt === undefined || now - state.retryableErrorAt <= RETRY_PENDING_WINDOW_MS;
+}
+
+/** Whether a response's Content-Type names a JSON body (an API error rather than an HTML block page). */
+export function isJsonContentType(headers: unknown): boolean {
+  if (!headers || typeof headers !== "object") return false;
+  for (const [name, value] of Object.entries(headers as Record<string, unknown>)) {
+    if (name.toLowerCase() === "content-type" && typeof value === "string" && /\bjson\b/i.test(value)) return true;
+  }
+  return false;
 }
