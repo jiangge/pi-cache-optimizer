@@ -2152,7 +2152,9 @@ export default function (pi: ExtensionAPI) {
     }
 
     // ── 403: proxy/CDN/WAF blocking ──
-    if (event.status === 403) {
+    // A JSON 403 is an API-level refusal (no balance, model not allowed), not a
+    // block page; Pi 1.6.1+ reports it for every OpenAI-compatible endpoint.
+    if (event.status === 403 && !isJsonContentType(event.headers)) {
       const key403 = modelKey(model);
 
       // Case 1: Pi's custom session-affinity headers are enabled. Offer the
@@ -2175,10 +2177,7 @@ export default function (pi: ExtensionAPI) {
       // default request fingerprint (User-Agent: OpenAI/JS ... or
       // X-Stainless-* headers). This is provider-specific; do NOT auto-fix by
       // writing a User-Agent because the right value depends on the endpoint.
-      // An API-level 403 (JSON body: no balance, model not allowed) is not a
-      // WAF block page. Pi 1.6.1+ reports error responses from every
-      // OpenAI-compatible endpoint, so this filter keeps the advice precise.
-      if (isOpenAISdkHeader403Applicable(model) && !isJsonContentType(event.headers)) {
+      if (isOpenAISdkHeader403Applicable(model)) {
         openAISdkHeader403Models.add(key403);
         if (warnedOpenAISdkHeader403Models.has(key403)) return;
         warnedOpenAISdkHeader403Models.add(key403);

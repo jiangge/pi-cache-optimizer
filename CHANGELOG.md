@@ -15,7 +15,7 @@ Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/
 
 ### Changed
 
-- On Pi 1.6.1+, HTTP error diagnostics (`prompt_cache_key` or retention rejected with 400, proxy blocking with 403) also run for OpenAI-compatible providers, because Pi now reports their error responses to extensions. A 403 with a JSON body (for example no balance or a model not allowed) no longer triggers the advice about proxies blocking the OpenAI SDK's User-Agent.
+- On Pi 1.6.1+, HTTP error diagnostics (`prompt_cache_key` or retention rejected with 400, proxy blocking with 403) also run for OpenAI-compatible providers, because Pi now reports their error responses to extensions. A 403 with a JSON body (for example no balance or a model not allowed) no longer triggers the 403 proxy-blocking advice (session-affinity headers or the OpenAI SDK's User-Agent).
 - Validated against Pi 1.7.0. `compat.supportsReasoningReplay` is now a known `models.json` key.
 
 ## [2.10.9] - 2026-11-26

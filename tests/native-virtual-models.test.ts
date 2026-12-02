@@ -655,6 +655,17 @@ describe("native virtual model hooks", () => {
     };
     assert.doesNotMatch(await fire({ "Content-Type": "application/json; charset=utf-8" }), /User-Agent/);
     assert.match(await fire({ "content-type": "text/html" }), /User-Agent/);
+    // Same for the session-affinity 403 advice: a JSON 403 records no fix suggestion.
+    const affinity = physical("aff-proxy", "chat-s", { baseUrl: "https://api.aff-proxy.example/v1", compat: { sendSessionAffinityHeaders: true } });
+    assert.equal(t.isSessionAffinity403Applicable(affinity), true);
+    const fireAffinity = async (headers: Record<string, string>) => {
+      const notifications: string[] = [];
+      await hooks.get("before_provider_request")!({ payload: { model: "chat-s", messages: [] } }, context(affinity));
+      await hooks.get("after_provider_response")!({ status: 403, headers }, context(affinity, {}, { notifications }));
+      return notifications.join("\n");
+    };
+    assert.doesNotMatch(await fireAffinity({ "content-type": "application/json" }), /sendSessionAffinityHeaders/);
+    assert.match(await fireAffinity({ "content-type": "text/html" }), /sendSessionAffinityHeaders/);
     assert.equal(t.isJsonContentType({ "content-type": "application/problem+json" }), true);
     assert.equal(t.isJsonContentType({ "content-type": "text/html" }), false);
   });
