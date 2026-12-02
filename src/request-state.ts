@@ -100,3 +100,22 @@ export type ProviderRequestState = {
   // A native virtual request whose dispatched id matched several providers.
   identityAmbiguous?: boolean;
 };
+
+/**
+ * Whether Pi may retry a provider response with this status: mirrors pi-ai's
+ * retryProviderRequest policy (x-should-retry wins, else 408, 409, 429, 5xx).
+ * Pi 1.6.1+ reports each such attempt through after_provider_response.
+ */
+export function isRetryableProviderStatus(status: unknown, headers: unknown): boolean {
+  if (typeof status !== "number") return false;
+  const record = headers && typeof headers === "object" ? headers as Record<string, unknown> : undefined;
+  let shouldRetry: unknown;
+  if (record) {
+    for (const [name, value] of Object.entries(record)) {
+      if (name.toLowerCase() === "x-should-retry") shouldRetry = value;
+    }
+  }
+  if (shouldRetry === "true") return true;
+  if (shouldRetry === "false") return false;
+  return status === 408 || status === 409 || status === 429 || status >= 500;
+}

@@ -3,6 +3,7 @@ import { type PiModel, type UnknownRecord, asRecord, isNonEmptyString, lower } f
 import { type CacheCompat, getEffectiveCompatSources, resolveEffectiveCompatFromConfig } from "./compat-config.ts";
 import { type PersistedCacheOptimizerConfig, type PersistedCacheOptimizerConfigV3, persistedCacheOptimizerConfig, runtimeOptimizerEnabled } from "./config.ts";
 import { getAssistantRecord, isOfficialOpenAIBaseUrl, isOpenAICompatibleProxyApi, modelKey, readEffectiveCompatConfig } from "./model-identity.ts";
+import { resolveExplicitCompatValue } from "./models-json-fix.ts";
 
 export const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH = 64;
 
@@ -98,10 +99,23 @@ export function addEffectiveSessionAffinityHeaders(
   return changed;
 }
 
-/** Pi 1.5.1+ `compat.promptCacheKeyMode` as merged into the model (provider compat, model compat, modelOverrides). */
+/**
+ * Pi 1.5.1+ `compat.promptCacheKeyMode` for a model. A value set in models.json
+ * (modelOverrides > models[] > provider compat) wins over the runtime model's
+ * compat, so an explicit "disabled" survives a provider extension that rebuilds
+ * the model without it. Pi's transport reads `compat.promptCacheKeyMode ?? "auto"`
+ * and sends no key for any value other than "auto" or "enabled", so an unknown
+ * value (possible only from extension-registered providers; models.json is
+ * schema-validated) is reported as "disabled". null and absent mean unset.
+ */
 export function getPromptCacheKeyMode(model: PiModel | undefined): "auto" | "enabled" | "disabled" | undefined {
-  const mode = asRecord(asRecord(model as unknown)?.compat)?.promptCacheKeyMode;
-  return mode === "auto" || mode === "enabled" || mode === "disabled" ? mode : undefined;
+  if (!model) return undefined;
+  const configured = resolveExplicitCompatValue(readEffectiveCompatConfig(), model.provider, model.id, "promptCacheKeyMode");
+  const mode = configured !== undefined
+    ? configured.value
+    : asRecord(asRecord(model as unknown)?.compat)?.promptCacheKeyMode;
+  if (mode === undefined || mode === null) return undefined;
+  return mode === "auto" || mode === "enabled" ? mode : "disabled";
 }
 
 export function shouldInjectOpenAIPromptCacheKeyForModel(model: PiModel | undefined): boolean {

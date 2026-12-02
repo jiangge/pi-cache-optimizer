@@ -5,6 +5,18 @@ last version Pi recorded for this package under "Extension Updates". Pi records 
 it sees this file, so notes start with the update after that.
 Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/commits/master).
 
+## [2.10.10] - 2026-12-02
+
+### Fixed
+
+- `compat.promptCacheKeyMode: "disabled"` set in `models.json` is now honored even when a provider extension supplies the model without it, so the extension no longer adds `prompt_cache_key` there. A mode other than `"auto"` or `"enabled"` from an extension provider is treated like `"disabled"`, as Pi itself does.
+- Native virtual models: same-id providers are compared on the final `prompt_cache_key` action, so providers that all omit the key, or a mode difference while the cache-key fallback is off, no longer make the extension skip its other request changes.
+- On Pi 1.6.1+, a rate-limited or server-error attempt that Pi retries no longer uses up the request's identity, so a later error notice and `/cache-optimizer fix` name the right model.
+
+### Changed
+
+- Validated against Pi 1.7.0. `compat.supportsReasoningReplay` is now a known `models.json` key.
+
 ## [2.10.9] - 2026-11-26
 
 ### Fixed

@@ -41,7 +41,7 @@ import { type PiCacheHintSnapshot, getCacheHintsService, getSessionPromptCacheKe
 import { isActionablePromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceipt, readPromptCacheKeyConfigReceiptSnapshot } from "./src/prompt-cache-key-config.ts";
 import { formatOptimizerRuntimeMode, getOptimizerRuntimeModeLines, readPersistedFooterMode } from "./src/config.ts";
 import { getCacheOptimizerArgumentCompletions } from "./src/command-completion.ts";
-import { MAX_PROVIDER_REQUEST_STATES, pruneProviderRequestStates, snapshotProviderRequestModel } from "./src/request-state.ts";
+import { MAX_PROVIDER_REQUEST_STATES, isRetryableProviderStatus, pruneProviderRequestStates, snapshotProviderRequestModel } from "./src/request-state.ts";
 import { NO_PROMPT_REWRITE_ENV } from "./src/config.ts";
 import { createCacheOptimizerCommandHandler } from "./src/command.ts";
 import { type ProviderRequestState } from "./src/request-state.ts";
@@ -183,6 +183,7 @@ export const __internals_for_tests = {
   isNonEmptyString,
   shouldInjectOpenAIPromptCacheKey,
   shouldInjectOpenAIPromptCacheKeyForModel,
+  isRetryableProviderStatus,
   isOpenAICompatibleApi,
   isAnthropicMessagesApi,
   isOpenAICompatibleProxyApi,
@@ -1718,12 +1719,17 @@ export default function (pi: ExtensionAPI) {
       hasExplicitLongRetentionOptIn(model),
       promptCacheRetention400Models.has(key),
       anthropicTtlOrderErrorModels.has(key),
-      isPromptCacheKeyOmittedForModel(model),
-      // The decision, not the raw compat.promptCacheKeyMode: "enabled",
-      // "auto" and an unset mode all inject, so only "disabled" may split
-      // otherwise-equal candidates (PR #32).
-      shouldInjectOpenAIPromptCacheKeyForModel(model),
+      // The hook's final prompt_cache_key action, not its inputs: omit wins,
+      // then inject only while the fallback is on. "enabled", "auto" and an
+      // unset mode all inject, so only an action difference splits
+      // otherwise-equal candidates (PR #32). Non-proxy apis are always "none".
+      promptCacheKeyAction(model),
     ]);
+  }
+
+  function promptCacheKeyAction(model: PiModel): "omit" | "inject" | "none" {
+    if (isPromptCacheKeyOmittedForModel(model)) return "omit";
+    return shouldInjectOpenAIPromptCacheKey() && shouldInjectOpenAIPromptCacheKeyForModel(model) ? "inject" : "none";
   }
 
   pi.on("session_start", async (event, ctx) => {
@@ -2075,7 +2081,11 @@ export default function (pi: ExtensionAPI) {
         for (const state of pendingStates) state.correlationAmbiguous = true;
       }
     }
-    if (responseState) responseState.responseReceived = true;
+    // Pi 1.6.1+ also fires this hook for HTTP error responses and for every
+    // retried attempt, while before_provider_request fired once. A retryable
+    // error is not the request's last response: keep its record pending so the
+    // retry's response (and a concurrent request's) still correlates exactly.
+    if (responseState && !isRetryableProviderStatus(event.status, event.headers)) responseState.responseReceived = true;
     // A native virtual request whose physical provider could not be pinned
     // records no model-scoped header evidence; finalized assistant messages
     // still carry exact provider/model identity.

@@ -474,6 +474,97 @@ describe("native virtual model hooks", () => {
     assert.equal((await send([unsetB, disabledA])).prompt_cache_key, undefined);
   });
 
+  test("request policy: getAll fallback, non-proxy apis and the final cache-key action (2.10.8 L2/L3)", async () => {
+    const { hooks } = setup();
+    const selected = virtualModel();
+    const send = async (payload: Record<string, unknown>, options: { available?: TestModel[]; all?: TestModel[] }) => {
+      const result = await hooks.get("before_provider_request")!({ payload }, context(selected, options));
+      return (result ?? payload) as Record<string, unknown>;
+    };
+    const enabledA = physical("proxy-a", "shared-chat", { compat: { promptCacheKeyMode: "enabled" } });
+    const disabledB = physical("proxy-b", "shared-chat", { compat: { promptCacheKeyMode: "disabled" } });
+    const enabledB = physical("proxy-b", "shared-chat", { compat: { promptCacheKeyMode: "enabled" } });
+    const expectedKey = derivePromptCacheKey("native-virtual-session");
+
+    // No credentialed candidate: the getAll() fallback must split on the mode too.
+    assert.equal((await send({ model: "shared-chat", messages: [] }, { available: [], all: [enabledA, disabledB] })).prompt_cache_key, undefined);
+    assert.equal((await send({ model: "shared-chat", messages: [] }, { available: [], all: [enabledA, enabledB] })).prompt_cache_key, expectedKey);
+
+    // Non-proxy apis never act on prompt_cache_key, so the mode must not split them.
+    const official = { api: "openai-responses", baseUrl: "https://api.openai.com/v1" };
+    const responsesA = physical("openai", "gpt-6.1-sol", { ...official, compat: {} });
+    const responsesB = physical("openai-alt", "gpt-6.1-sol", { ...official, compat: { promptCacheKeyMode: "disabled" } });
+    const responses = await send(
+      { model: "gpt-6.1-sol", input: [], prompt_cache_retention: "24h", prompt_cache_key: "pi-key" },
+      { available: [responsesA, responsesB] },
+    );
+    assert.equal(responses.prompt_cache_retention, "24h");
+    assert.equal(responses.prompt_cache_key, "pi-key");
+
+    // Both providers omit the key: their differing modes do not change the action.
+    const previousConfig = t.readPersistedCacheOptimizerConfig();
+    t.setPersistedCacheOptimizerConfig({ version: 2, promptCacheKey: { omit: ["omit-a/omit-shared", "omit-b/omit-shared"] } } as any);
+    try {
+      const omitA = physical("omit-a", "omit-shared", { compat: { promptCacheKeyMode: "enabled" } });
+      const omitB = physical("omit-b", "omit-shared", { compat: { promptCacheKeyMode: "disabled" } });
+      const omitted = await send({ model: "omit-shared", messages: [], prompt_cache_key: "pi-key" }, { available: [omitA, omitB] });
+      assert.equal("prompt_cache_key" in omitted, false);
+    } finally {
+      t.setPersistedCacheOptimizerConfig(previousConfig);
+    }
+  });
+
+  test("promptCacheKeyMode set only in models.json and unknown modes are honored (2.10.8 L1/L4)", async () => {
+    const { hooks } = setup();
+    const selected = virtualModel();
+    const modelsPath = join(agentDir, "models.json");
+    await writeFile(modelsPath, JSON.stringify({ providers: { "proxy-b": { compat: { promptCacheKeyMode: "disabled" } } } }));
+    try {
+      const enabledA = physical("proxy-a", "shared-chat", { compat: { promptCacheKeyMode: "enabled" } });
+      const runtimeB = physical("proxy-b", "shared-chat", { compat: {} });
+      const send = async (available: TestModel[]) => {
+        const payload = { model: "shared-chat", messages: [] };
+        const result = await hooks.get("before_provider_request")!({ payload }, context(selected, { available }));
+        return (result ?? payload) as Record<string, unknown>;
+      };
+      assert.equal(t.shouldInjectOpenAIPromptCacheKeyForModel(runtimeB), false);
+      assert.equal((await send([runtimeB])).prompt_cache_key, undefined);
+      assert.equal((await send([enabledA, runtimeB])).prompt_cache_key, undefined);
+      // Non-virtual request to the same provider.
+      const direct = { model: "shared-chat", messages: [] };
+      const directResult = (await hooks.get("before_provider_request")!({ payload: direct }, context(runtimeB))) ?? direct;
+      assert.equal((directResult as Record<string, unknown>).prompt_cache_key, undefined);
+    } finally {
+      await rm(modelsPath, { force: true });
+    }
+
+    // Pi sends no key for any present mode other than "auto" or "enabled".
+    assert.equal(t.shouldInjectOpenAIPromptCacheKeyForModel(physical("ext", "m", { compat: { promptCacheKeyMode: "off" } })), false);
+    assert.equal(t.shouldInjectOpenAIPromptCacheKeyForModel(physical("ext", "m", { compat: { promptCacheKeyMode: null } })), true);
+    assert.equal(t.shouldInjectOpenAIPromptCacheKeyForModel(physical("ext", "m", { compat: { promptCacheKeyMode: "auto" } })), true);
+  });
+
+  test("a retryable error response does not consume the request's identity (Pi 1.6.1+)", async () => {
+    const { hooks } = setup();
+    const requested = physical("proxy-a", "chat-a");
+    const switched = physical("proxy-b", "chat-b");
+    const notifications: string[] = [];
+    await hooks.get("before_provider_request")!({ payload: { model: "chat-a", messages: [] } }, context(requested));
+    // Pi 1.6.1+ reports the 429 attempt, retries, then reports the final 400.
+    // The selection changed meanwhile; the 400 still belongs to proxy-a.
+    await hooks.get("after_provider_response")!({ status: 429, headers: { "retry-after": "1" } }, context(switched, {}, { notifications }));
+    await hooks.get("after_provider_response")!(
+      { status: 400, headers: { "x-error": "Unsupported parameter: prompt_cache_key" } },
+      context(switched, {}, { notifications }),
+    );
+    assert.ok(notifications.some((text) => text.includes("proxy-a/chat-a") && text.includes("prompt_cache_key")), notifications.join("\n"));
+    assert.equal(notifications.some((text) => text.includes("proxy-b/chat-b")), false);
+    assert.equal(t.isRetryableProviderStatus(503, {}), true);
+    assert.equal(t.isRetryableProviderStatus(503, { "X-Should-Retry": "false" }), false);
+    assert.equal(t.isRetryableProviderStatus(400, { "x-should-retry": "true" }), true);
+    assert.equal(t.isRetryableProviderStatus(400, {}), false);
+  });
+
   test("session-affinity header bridge fails closed for native virtual selections", async () => {
     const modelsPath = join(agentDir, "models.json");
     await writeFile(modelsPath, JSON.stringify({ providers: { proxy: { compat: { sendSessionAffinityHeaders: true } } } }));
