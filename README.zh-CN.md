@@ -236,11 +236,12 @@ Pi 0.84.1 还修复了内置 Fireworks 渠道对拒绝 `prompt_cache_retention` 
 
 本扩展通过设置 `PI_CACHE_RETENTION=long` 请求长 prompt 缓存保留，但只在即将使用的模型走 Pi 内置传输时才这样做（即 `KnownApi`：`openai-completions`、`openai-responses`、`azure-openai-responses`、`openai-codex-responses`、`anthropic-messages`、`bedrock-converse-stream`、`google-generative-ai`、`google-vertex`、`mistral-conversations`、`pi-messages`）。使用这些 api 的 `models.json` 自定义 provider 和代理也算内置。其他扩展注册的、使用自有 api id 的 provider（例如 pi-devin 的 `devin-connect`）可能按自己的规则读取 `PI_CACHE_RETENTION`——pi-devin 会拒绝目录中保留期不是 24h 的模型使用 `long`（#34）——因此对这类 provider，该变量会恢复为 Pi 启动时的值（未设置、`short` 或其他值）。同步时机：`session_start`、`model_select`、`before_agent_start`、`turn_start`、`before_provider_headers` 以及 `/cache-optimizer enable|disable`。你自己设置的 `PI_CACHE_RETENTION=long` 永远不会被移除，即使是扩展 provider；此时 `/cache-optimizer doctor` 会提示该 provider 可能拒绝 long。其余情况 doctor 显示 `long retention: not forced for extension provider api <api>`。
 
-扩展每次强制设置 `long` 时还会设置 `PI_CACHE_OPTIMIZER_FORCED_RETENTION=1`。继承这两个变量的子 Pi 进程会把继承来的 `long` 视为未设置，而不是你自己的设置。
+扩展每次强制设置 `long` 时还会设置 `PI_CACHE_OPTIMIZER_FORCED_RETENTION=1`。继承这两个变量的子 Pi 进程会把继承来的 `long` 视为未设置，而不是你自己的设置。如果要在这样的子进程里保留你自己的 `long`，请同时去掉标记：`env -u PI_CACHE_OPTIMIZER_FORCED_RETENTION PI_CACHE_RETENTION=long pi`。
 
 已知限制：
 
-- 原生虚拟模型（`api: "pi-virtual"`）仍强制 `long`：Pi 在所有能看到它的 hook 之后才按请求选择物理模型。路由到 pi-devin 等扩展 provider 的虚拟模型仍可能触发 #34；请直接选择物理模型，或在该会话中禁用优化器。
+- 原生虚拟模型（`api: "pi-virtual"`）仍强制 `long`：Pi 在所有能看到它的 hook 之后才按请求选择物理模型。路由到 pi-devin 等扩展 provider 的虚拟模型仍可能触发 #34；请直接选择物理模型，或执行 `/cache-optimizer disable`（作用于当前 Pi 进程）。此时 `/cache-optimizer doctor` 会显示 `long retention: forced (native virtual model; …)`。
+- 旧版 / registry 路由器按 hook 运行时它报告的路由判定；如果路由器在单次请求内部故障切换到 pi-devin 等扩展 provider，仍会带着强制的 `long`；而路由器使用自有 api、且路由无法解析时，不会获得强制的 `long`（静默失去长缓存保留，即使物理模型是内置的）。
 - 会话模型是内置模型时，其他扩展通过 `ctx.modelRegistry` 直接调用扩展 provider，会绕过所有同步点，仍读到 `long`。
 - 同一进程内的多个 SDK session 共享 `process.env`，变量取决于最后一次同步的 session。
 - 使用自有 api id、但内部委托给内置传输的扩展 provider 不再获得强制的 `long`。

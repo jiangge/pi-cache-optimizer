@@ -98,8 +98,8 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
 
       if (subcommand === "enable") {
         setRuntimeOptimizerEnabled(true);
-        // Force long retention only when the current model uses a Pi built-in
-        // transport (issue #34).
+        // Enabling only flips the flag; force long retention only when the
+        // current model uses a Pi built-in transport (issue #34).
         syncCacheRetentionEnvForModel(selectedModel, cmdCtx);
         await resetCurrentSessionStats();
         await flushPersistCacheStats(cmdCtx);

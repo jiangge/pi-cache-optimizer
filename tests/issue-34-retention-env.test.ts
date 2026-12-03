@@ -209,6 +209,49 @@ describe("issue #34: syncCacheRetentionEnvForModel", () => {
   });
 });
 
+describe("issue #34: route snapshot without api (deviation 1)", () => {
+  async function decideWithSnapshot(routerApi: string) {
+    const jiti = createJiti(join(process.cwd(), "tests", "issue-34-retention-env.test.ts"), { interopDefault: false, moduleCache: false });
+    const sync = await jiti.import<typeof import("../src/retention-sync.ts")>(join(process.cwd(), "src", "retention-sync.ts"));
+    const symbol = Symbol.for("pi.routing.registry.v1");
+    const original = (globalThis as any)[symbol];
+    const routerModel = model("x-router", "auto", routerApi);
+    const ctx = {
+      sessionManager: { getSessionId: () => "s", getBranch: () => [] },
+      // The physical model is not registered, so its api cannot be resolved.
+      modelRegistry: { find: () => undefined, getAvailable: () => [], getAll: () => [] },
+    };
+    try {
+      (globalThis as any)[symbol] = {
+        version: 1,
+        registerRouter: () => () => undefined,
+        getRouter: (provider: string) => provider === "x-router"
+          ? { resolveActiveRoute: () => ({ provider: "x", modelId: "y" }) }
+          : undefined,
+      };
+      const env: Env = {};
+      const baseline = captureCacheRetentionEnv(env);
+      const decision = sync.syncCacheRetentionEnvForModel(routerModel as any, ctx as any, env, baseline);
+      return { decision, env };
+    } finally {
+      if (original === undefined) delete (globalThis as any)[symbol];
+      else (globalThis as any)[symbol] = original;
+    }
+  }
+
+  test("falls back to the selected model's api: a built-in router api keeps long", async () => {
+    const { decision, env } = await decideWithSnapshot("openai-completions");
+    assert.deepEqual(decision, { forceLong: true, reason: "built-in-api", api: "openai-completions" });
+    assert.equal(env[RETENTION], "long");
+  });
+
+  test("falls back to the selected model's api: a router's own api restores the baseline", async () => {
+    const { decision, env } = await decideWithSnapshot("router-api");
+    assert.deepEqual(decision, { forceLong: false, reason: "extension-api", api: "router-api" });
+    assert.deepEqual(env, {});
+  });
+});
+
 describe("issue #34: extension hooks and command", () => {
   const ENV_NAMES = ["PI_CODING_AGENT_DIR", RETENTION, MARKER, "PI_CACHE_OPTIMIZER_FOOTER_MODE"];
 
@@ -300,7 +343,7 @@ describe("issue #34: extension hooks and command", () => {
       assert.doesNotThrow(() => devinStream(false));
       // before_provider_headers is the last sync point.
       process.env[RETENTION] = "long";
-      h.hook("before_provider_headers", { headers: {} });
+      await h.hook("before_provider_headers", { headers: {} });
       assert.equal(devinResolveRetention({}), "short");
       assert.equal(process.env[MARKER], undefined);
     });
@@ -392,13 +435,54 @@ describe("issue #34: extension hooks and command", () => {
       process.env[RETENTION] = "long";
       await h.hook("before_agent_start", event);
       assert.equal(process.env[RETENTION], undefined);
-      assert.equal(readHint()?.cacheRetention, undefined);
+      const devinHint = readHint();
+      assert.ok(devinHint, "before_agent_start published a hint for devin");
+      assert.equal(devinHint.cacheRetention, undefined);
 
       h.ctx.model = anthropic;
       await h.hook("before_agent_start", event);
       assert.equal(process.env[RETENTION], "long");
       assert.equal(readHint()?.cacheRetention, "long");
       assert.equal(hints.length, 2, "cache hints service exposes the latest hint");
+    });
+  });
+
+  test("session_shutdown restores the startup value and drops the marker", async () => {
+    await withHarness({}, async (h) => {
+      await start(h, anthropic);
+      assert.equal(process.env[RETENTION], "long");
+      assert.equal(process.env[MARKER], "1");
+      await h.close();
+      assert.deepEqual([process.env[RETENTION], process.env[MARKER]], [undefined, undefined]);
+    });
+  });
+
+  test("another startup value (1h) is restored exactly for devin and on session_shutdown", async () => {
+    await withHarness({ [RETENTION]: "1h" }, async (h) => {
+      await start(h, devin);
+      assert.deepEqual([process.env[RETENTION], process.env[MARKER]], ["1h", undefined]);
+      await h.select(anthropic);
+      assert.deepEqual([process.env[RETENTION], process.env[MARKER]], ["long", "1"]);
+      await h.close();
+      assert.deepEqual([process.env[RETENTION], process.env[MARKER]], ["1h", undefined]);
+    });
+  });
+
+  test("no model at session_start keeps long; selecting devin then restores (deviation 2)", async () => {
+    await withHarness({}, async (h) => {
+      await start(h, undefined);
+      assert.equal(process.env[RETENTION], "long");
+      await h.select(devin);
+      assert.equal(process.env[RETENTION], undefined);
+      assert.equal(process.env[MARKER], undefined);
+    });
+  });
+
+  test("doctor explains that native virtual models still force long", async () => {
+    await withHarness({}, async (h) => {
+      await start(h, virtual);
+      await h.command("doctor");
+      assert.match(h.notices.at(-1) ?? "", /long retention: forced \(native virtual model; physical model is chosen after the hooks/);
     });
   });
 });

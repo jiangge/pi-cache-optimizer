@@ -93,6 +93,12 @@ export function describeCacheRetentionSyncForDoctor(
   baseline: CacheRetentionEnvSnapshot = STARTUP_CACHE_RETENTION_ENV,
 ): string[] {
   const decision = decideCacheRetentionForModel(model, ctx);
+  if (decision.reason === "native-virtual") {
+    return [
+      "long retention: forced (native virtual model; physical model is chosen after the hooks — " +
+        "select an extension-provider model directly if it rejects long)",
+    ];
+  }
   if (decision.reason !== "extension-api") return [];
   const api = decision.api || "(unknown)";
   if (userRequestedLongCacheRetention(baseline) && env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE) {

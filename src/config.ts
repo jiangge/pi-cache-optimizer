@@ -1,7 +1,7 @@
 import { type AtomicTargetGuard, atomicCreateTextFileNoReplace, atomicReplaceTextFilePreservingMode, hashText, withModelsJsonTransactionLock } from "./atomic-fs.ts";
 import { LOG_PREFIX, type MutableEnv, asRecord, getErrorCode, isNonEmptyString } from "./common.ts";
 import { STATE_DIR } from "./paths.ts";
-import { PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, requestLongCacheRetention, restoreCacheRetentionEnv } from "./retention.ts";
+import { PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, restoreCacheRetentionEnv } from "./retention.ts";
 import { type Stats, readFileSync } from "node:fs";
 import { lstat, mkdir, readFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
@@ -354,13 +354,15 @@ export function setPersistedCacheOptimizerConfig(config: PersistedCacheOptimizer
   persistedFooterStatsMode = persistedCacheOptimizerConfig.footerMode;
 }
 
+/**
+ * Flip the runtime optimizer flag. Enabling does not touch PI_CACHE_RETENTION:
+ * whether `long` is forced depends on the model about to be used (issue #34),
+ * so callers must call syncCacheRetentionEnvForModel right after enabling.
+ * Disabling restores the user's startup value, which is safe for every model.
+ */
 export function setRuntimeOptimizerEnabled(enabled: boolean, env: MutableEnv = process.env): void {
   runtimeOptimizerEnabled = enabled;
-  if (enabled) {
-    requestLongCacheRetention(env);
-  } else {
-    restoreCacheRetentionEnv(STARTUP_CACHE_RETENTION_ENV, env);
-  }
+  if (!enabled) restoreCacheRetentionEnv(STARTUP_CACHE_RETENTION_ENV, env);
 }
 
 export function isRuntimeOptimizerEnabled(): boolean {
