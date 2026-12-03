@@ -22,6 +22,7 @@ Pi extension for improving provider-side KV / prompt cache hit rates. It keeps s
 - [Footer refresh (2.10)](#footer-refresh-210)
 - [Footer cache stats mode](#footer-cache-stats-mode)
 - [OpenAI-compatible proxy setup](#openai-compatible-proxy-setup)
+- [Long cache retention and extension providers](#long-cache-retention-and-extension-providers)
 - [Prompt cache warming (Pi 0.86+)](#prompt-cache-warming-pi-086)
 - [Adaptive thinking models](#adaptive-thinking-models)
 - [Auto-repair with `/cache-optimizer fix`](#auto-repair-with-cache-optimizer-fix)
@@ -36,7 +37,7 @@ Pi extension for improving provider-side KV / prompt cache hit rates. It keeps s
 ## What it does
 
 - Compresses Pi's skill list into a grouped Markdown list that keeps every skill name and description (only the XML envelope and repeated paths are removed), and strips session-overview churn. Both are in-place edits that never move content between Pi's prompt sections, and they also apply to OpenAI Responses/Codex models. (Earlier versions also lifted "stable" content to the front of the prompt; Pi >= 0.86 already orders its sections from stable to variable, and measured prefix stability was identical, so that step was removed.)
-- Requests long cache retention when Pi/provider compat supports it.
+- Requests long cache retention for Pi built-in transports when Pi/provider compat supports it (never for extension providers with their own api; see [Long cache retention and extension providers](#long-cache-retention-and-extension-providers)).
 - Adds a conservative per-session `prompt_cache_key` fallback for `openai-completions` proxy payloads when no effective key exists. The values this extension adds itself (that key fallback, the session-affinity header bridge, and cache hints) are a one-way hash of the Pi session id (`pi-<32 hex>`); keys and headers that Pi core sets on its own are left untouched, and an existing key is never overwritten. Pi 1.0+ owns this field for Responses/Codex transports.
 - Warns once for third-party OpenAI-compatible proxies missing cache/session-affinity compat flags.
 - Detects adaptive-thinking compat for Claude (opus-4.6+ including Opus 5, sonnet-4.6+ including Sonnet 5, fable-5+, haiku-5+ including Haiku 5.5) and Kimi Coding K3 / `kimi-for-coding` custom channels.
@@ -197,7 +198,7 @@ The preview explains that the setting is stored in the extension-owned `pi-cache
 
 Third-party `openai-completions` proxies (LiteLLM / OneAPI / NewAPI / OpenRouter-like channels) often route one session across multiple upstream backends. That splits provider-side prompt caches.
 
-Pi 0.84.1 also fixes built-in Fireworks compatibility for models that reject `prompt_cache_retention`; the extension avoids provider-name special cases and resolves exact provider/model compat from `models.json` plus the runtime model. Pi 0.81+ also has a built-in `llama.cpp` provider using an OpenAI-shaped transport. The extension keeps its session-id key fallback for third-party `openai-completions` channels, while Pi 1.0+ owns the key for Responses/Codex transports. The built-in provider's explicit compat fingerprint is excluded from generic proxy routing/session-affinity advice, but a custom or overridden provider that merely reuses the id `llama.cpp` is treated like any other OpenAI-compatible channel. `prompt_cache_retention` follows one safety rule: the extension only undoes the side effect of its own `PI_CACHE_RETENTION=long`. In order: a model that already rejected the parameter in this process never gets it again; official OpenAI keeps it; an explicit `supportsLongCacheRetention: true` (from `models.json`, or on the runtime model from a provider extension; an explicit `false` in `models.json` still wins) keeps it; a `PI_CACHE_RETENTION=long` you set yourself before Pi started keeps it; otherwise it is removed before sending. Azure OpenAI is not allow-listed because extended retention there depends on the deployed model. `/cache-optimizer doctor` shows the latest decision and its reason. The extension-owned `pi-cache-optimizer-config.json` stores per-model key opt-outs only for `openai-completions`.
+Pi 0.84.1 also fixes built-in Fireworks compatibility for models that reject `prompt_cache_retention`; the extension avoids provider-name special cases and resolves exact provider/model compat from `models.json` plus the runtime model. Pi 0.81+ also has a built-in `llama.cpp` provider using an OpenAI-shaped transport. The extension keeps its session-id key fallback for third-party `openai-completions` channels, while Pi 1.0+ owns the key for Responses/Codex transports. The built-in provider's explicit compat fingerprint is excluded from generic proxy routing/session-affinity advice, but a custom or overridden provider that merely reuses the id `llama.cpp` is treated like any other OpenAI-compatible channel. `prompt_cache_retention` follows one safety rule: the extension only undoes the side effect of its own `PI_CACHE_RETENTION=long`, which it sets only for Pi built-in transports (see [Long cache retention and extension providers](#long-cache-retention-and-extension-providers)). In order: a model that already rejected the parameter in this process never gets it again; official OpenAI keeps it; an explicit `supportsLongCacheRetention: true` (from `models.json`, or on the runtime model from a provider extension; an explicit `false` in `models.json` still wins) keeps it; a `PI_CACHE_RETENTION=long` you set yourself before Pi started keeps it (a `long` inherited from a parent Pi whose optimizer forced it does not count); otherwise it is removed before sending. Azure OpenAI is not allow-listed because extended retention there depends on the deployed model. `/cache-optimizer doctor` shows the latest decision and its reason. The extension-owned `pi-cache-optimizer-config.json` stores per-model key opt-outs only for `openai-completions`.
 
 For real proxies, start with session affinity:
 
@@ -230,6 +231,20 @@ Notes:
 - DeepSeek model names select the `DS cache` adapter only; they do not prove a reasoning wire protocol. Generic cache/routing advice remains active for absent or non-DeepSeek formats. DeepSeek replay advice is shown only when effective `compat.thinkingFormat: "deepseek"` is explicitly configured; it never treats `thinkingFormat` as a missing fix key.
 - Do not add `thinkingFormat: "deepseek"` merely because a model id contains `deepseek`; `openai`, `qwen`, `openrouter`, `together`, or no explicit format are all valid catalog cases.
 - This extension's `doctor` and `compat` commands only advise; they do not modify `models.json`.
+
+## Long cache retention and extension providers
+
+The extension asks Pi for long prompt-cache retention by setting `PI_CACHE_RETENTION=long`, but only while the model about to be used runs on one of Pi's built-in transports (the `KnownApi` ids: `openai-completions`, `openai-responses`, `azure-openai-responses`, `openai-codex-responses`, `anthropic-messages`, `bedrock-converse-stream`, `google-generative-ai`, `google-vertex`, `mistral-conversations`, `pi-messages`). Custom `models.json` providers and proxies that use these ids count as built-in. A provider registered by another extension with its own api id (for example pi-devin's `devin-connect`) may read `PI_CACHE_RETENTION` with its own rules — pi-devin refuses `long` for models whose catalog retention is not 24h (#34) — so for those the variable is put back to whatever it was when Pi started (unset, `short`, or any other value). The value is re-synced on `session_start`, `model_select`, `before_agent_start`, `turn_start`, `before_provider_headers`, and `/cache-optimizer enable|disable`. A `PI_CACHE_RETENTION=long` you set yourself is never removed, even for extension providers; `/cache-optimizer doctor` then warns that the provider may reject it. Otherwise doctor shows `long retention: not forced for extension provider api <api>`.
+
+Whenever the extension forces `long` it also sets `PI_CACHE_OPTIMIZER_FORCED_RETENTION=1`. A child Pi process that inherits both treats the inherited `long` as unset rather than as your own setting.
+
+Known limits:
+
+- Native virtual models (`api: "pi-virtual"`) keep forcing `long`: Pi picks the physical model per request after every hook that could see it. A virtual model that routes to an extension provider such as pi-devin can still hit #34; select the physical model directly or unset the forced value by disabling the optimizer for that session.
+- Another extension that calls an extension provider directly through `ctx.modelRegistry` while the session model is a built-in one bypasses every sync point and still sees `long`.
+- Several SDK sessions in one process share `process.env`; the variable follows whichever session synced last.
+- An extension provider with its own api id that internally delegates to a built-in transport no longer gets the forced `long`.
+- pi-devin models whose catalog retention is 24h also no longer get the forced `long`; set `PI_CACHE_RETENTION=long` yourself if you want it there.
 
 ## Prompt cache warming (Pi 0.86+)
 
