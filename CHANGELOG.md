@@ -5,6 +5,25 @@ last version Pi recorded for this package under "Extension Updates". Pi records 
 it sees this file, so notes start with the update after that.
 Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/commits/master).
 
+## [2.10.11] - 2026-12-03
+
+### Fixed
+
+- Extension providers no longer fail because of the optimizer's long cache retention (#34, thanks @brglng). The optimizer set `PI_CACHE_RETENTION=long` for the whole Pi process, and pi-devin (api `devin-connect`) reads that variable itself and refuses Devin models whose catalog retention is not 24h before any request hook can intervene. `long` is now forced only while the current model runs on one of Pi's built-in transports (`KnownApi`: OpenAI Completions/Responses/Codex, Azure Responses, Anthropic, Bedrock, Google Generative AI/Vertex, Mistral, `pi-messages`; custom `models.json` providers and proxies on these apis included). For any other api the variable is put back to its startup value (unset, `short`, or whatever you set). It is re-synced on session start, model change, each agent run and turn, just before the provider request headers, and on `/cache-optimizer enable|disable`.
+- `/cache-optimizer doctor` now warns when your own `PI_CACHE_RETENTION=long` (which is still never removed) meets an extension provider that may reject it, shows `long retention: not forced for extension provider api <api>` when the optimizer leaves the variable alone, and shows `long retention: forced (native virtual model; …)` when a native virtual model keeps the forced `long`.
+- A child Pi started from a Pi whose optimizer forced `long` no longer mistakes the inherited value for your own setting (the optimizer marks its forced value with `PI_CACHE_OPTIMIZER_FORCED_RETENTION=1`), so the `prompt_cache_retention` gate and doctor no longer report `user-requested-long` for it.
+
+### Changed
+
+- Extension providers with their own api id no longer get the forced `long`, including pi-devin models whose retention is 24h and extension providers that delegate to a built-in transport internally. Set `PI_CACHE_RETENTION=long` yourself to keep it for them.
+
+### Known limits
+
+- Native virtual models (`pi-virtual`) still force `long`, because Pi picks the physical model after every hook that could see it; a virtual model routed to pi-devin can still hit #34. Select the physical model directly, or run `/cache-optimizer disable` (applies to this Pi process).
+- Legacy / registry routers are judged by the route they report when the hooks run; a router that fails over to an extension provider inside a single request still sends the forced `long`, and a router with its own api whose route cannot be resolved gets no forced `long` (a silent loss of long retention).
+- Another extension calling an extension provider directly through `ctx.modelRegistry`, and several SDK sessions sharing one process, are outside the sync points.
+- A child Pi inherits the forced-retention marker; to keep your own `long` there, run `env -u PI_CACHE_OPTIMIZER_FORCED_RETENTION PI_CACHE_RETENTION=long pi`.
+
 ## [2.10.10] - 2026-12-02
 
 ### Fixed
