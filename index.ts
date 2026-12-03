@@ -22,7 +22,8 @@ import { STATS_INCREMENTAL_ENV, STATS_TIMING_ENV, STATS_VERIFY_ENV, isStatsIncre
 import { CONFIG_FILE_PATH, VIRTUAL_REWRITE_ENV, FOOTER_MODE_ENV, TOOL_ORDER_ENV, featureEnabled, footerStatsMode, isEnabledEnv, isToolOrderEnabled, parseFooterStatsMode, parsePersistedCacheOptimizerConfig, readPersistedCacheOptimizerConfig, resolveFooterStatsMode, runtimeOptimizerEnabled, setPersistedCacheOptimizerConfig, shouldInjectOpenAIPromptCacheKey, writePersistedCacheOptimizerConfig, writePersistedFeature, writePersistedFooterMode } from "./src/config.ts";
 import { HOST_PI_VERSION, readHostCacheWarmingDefault } from "./src/host-pi.ts";
 import { decideZeroPriceWarming, isIdleWarmingDecision, readCacheWarmingSetting } from "./src/cache-warming.ts";
-import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, captureCacheRetentionEnv, getOrCaptureCacheRetentionBaseline, decidePromptCacheRetention, recordPromptCacheRetentionDecision, requestLongCacheRetention, restoreCacheRetentionEnv, userRequestedLongCacheRetention } from "./src/retention.ts";
+import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV, PI_BUILT_IN_TRANSPORT_APIS, captureCacheRetentionEnv, getOrCaptureCacheRetentionBaseline, decidePromptCacheRetention, isPiBuiltInTransportApi, recordPromptCacheRetentionDecision, requestLongCacheRetention, restoreCacheRetentionEnv, userRequestedLongCacheRetention } from "./src/retention.ts";
+import { decideCacheRetentionForModel, describeCacheRetentionSyncForDoctor, syncCacheRetentionEnvForModel } from "./src/retention-sync.ts";
 import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
 import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
@@ -268,6 +269,12 @@ export const __internals_for_tests = {
   captureCacheRetentionEnv,
   requestLongCacheRetention,
   restoreCacheRetentionEnv,
+  isPiBuiltInTransportApi,
+  PI_BUILT_IN_TRANSPORT_APIS,
+  PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV,
+  decideCacheRetentionForModel,
+  describeCacheRetentionSyncForDoctor,
+  syncCacheRetentionEnvForModel,
   setRuntimeOptimizerEnabled,
   isRuntimeOptimizerEnabled,
   getOptimizerRuntimeModeLines,
@@ -1738,7 +1745,10 @@ export default function (pi: ExtensionAPI) {
   }
 
   pi.on("session_start", async (event, ctx) => {
-    if (runtimeOptimizerEnabled) requestLongCacheRetention();
+    // Force long retention only for Pi built-in transports; an extension
+    // provider may reject it (issue #34). Restore never fires model_select, so
+    // the restored session's model is synced here.
+    syncCacheRetentionEnvForModel(ctx.model, ctx);
     // Do not block Pi's startup on historical stats (issue #28). The
     // restore runs in the background (chained after any earlier restore so
     // two never interleave) and the footer is published when it finishes.
@@ -1851,6 +1861,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("model_select", async (event, ctx) => {
+    syncCacheRetentionEnvForModel(event.model, ctx);
     if (runtimeOptimizerEnabled) notifyCacheCompatIfNeeded(resolveRouteModel(event.model, ctx) ?? event.model, ctx, warnedModels);
     await waitForStatsRestore();
     await refreshShardAggregate({ full: false });
@@ -1858,6 +1869,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("before_agent_start", async (event, _ctx) => {
+    // First, so the cache hint below publishes the retention this request uses.
+    syncCacheRetentionEnvForModel(_ctx.model, _ctx);
     latestCacheHint = undefined;
     // Clear the legacy global before any bypass/disable early return. A valid
     // rewrite path republishes the current session key below; otherwise callers
@@ -1970,7 +1983,16 @@ export default function (pi: ExtensionAPI) {
     return changed ? { systemPrompt: finalPrompt } : {};
   });
 
+  pi.on("turn_start", (_event, ctx) => {
+    // Every agent run (including retries and queued messages) emits turn_start
+    // before Pi prepares the request, after any model change mid-run.
+    syncCacheRetentionEnvForModel(ctx.model, ctx);
+  });
+
   pi.on("before_provider_headers", (event, ctx) => {
+    // Last sync before the provider's stream reads PI_CACHE_RETENTION. Native
+    // virtual selections keep forcing long (the physical model is unknown here).
+    syncCacheRetentionEnvForModel(ctx.model, ctx);
     // Pi transforms headers before the payload exists and passes no model, so a
     // native virtual request's physical model is unknown here. Fail closed; Pi
     // core still sends the physical model's own configured affinity headers.

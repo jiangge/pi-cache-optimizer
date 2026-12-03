@@ -1,0 +1,404 @@
+// Issue #34: PI_CACHE_RETENTION=long is forced only for Pi built-in transports.
+// Extension providers (pi-devin's "devin-connect" api) read the variable with
+// their own rules and pi-devin rejects `long` for models without a 24h lifetime.
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { describe, test } from "node:test";
+import { createJiti } from "jiti";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+
+import {
+  PI_BUILT_IN_TRANSPORT_APIS,
+  PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV,
+  PI_CACHE_RETENTION_BASELINE_SYMBOL,
+  captureCacheRetentionEnv,
+  getOrCaptureCacheRetentionBaseline,
+  isPiBuiltInTransportApi,
+  requestLongCacheRetention,
+  restoreCacheRetentionEnv,
+  userRequestedLongCacheRetention,
+} from "../src/retention.ts";
+
+type Env = Record<string, string | undefined>;
+type Hook = (event: unknown, ctx: ExtensionContext) => unknown;
+
+const RETENTION = "PI_CACHE_RETENTION";
+const MARKER = PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV;
+
+function model(provider: string, id: string, api: string, baseUrl = `https://${provider}.example/v1`) {
+  return {
+    provider, id, name: id, api, baseUrl,
+    compat: {}, reasoning: false,
+    input: ["text"] as ("text" | "image")[],
+    cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+    contextWindow: 128_000, maxTokens: 8192,
+  };
+}
+
+const devin = model("devin", "swe-1.5", "devin-connect");
+const anthropic = model("anthropic", "claude-sonnet-4-5", "anthropic-messages", "https://api.anthropic.com");
+const virtual = { ...model("router", "auto", "pi-virtual", ""), api: "pi-virtual" };
+
+/** Stand-in for pi-devin 0.1.17 `ii()` (dist/instance-NE6T5NUF.js:12) and its 24h check. */
+function devinResolveRetention(options: { cacheRetention?: string; env?: Env }): string {
+  return options.cacheRetention
+    ? options.cacheRetention
+    : (options.env?.PI_CACHE_RETENTION || process.env.PI_CACHE_RETENTION) === "long" ? "long" : "short";
+}
+
+function devinStream(variantHas24h: boolean): void {
+  if (devinResolveRetention({}) === "long" && !variantHas24h) {
+    throw new Error("Long cache lifetime is not confirmed for this Devin model.");
+  }
+}
+
+describe("issue #34: built-in transport api contract", () => {
+  test("PI_BUILT_IN_TRANSPORT_APIS equals the installed pi-ai KnownApi union", async () => {
+    const require = createRequire(join(process.cwd(), "package.json"));
+    let typesPath: string;
+    try {
+      typesPath = join(dirname(require.resolve("@earendil-works/pi-ai/package.json")), "dist", "types.d.ts");
+    } catch {
+      typesPath = join(process.cwd(), "node_modules", "@earendil-works", "pi-ai", "dist", "types.d.ts");
+    }
+    const text = await readFile(typesPath, "utf8");
+    const match = /export type KnownApi\s*=\s*([^;]+);/.exec(text);
+    assert.ok(match, `KnownApi not found in ${typesPath}`);
+    const installed = [...match[1].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]).sort();
+    assert.ok(installed.length > 0);
+    assert.deepEqual([...PI_BUILT_IN_TRANSPORT_APIS].sort(), installed);
+  });
+
+  test("isPiBuiltInTransportApi", () => {
+    for (const api of PI_BUILT_IN_TRANSPORT_APIS) assert.equal(isPiBuiltInTransportApi(api), true, api);
+    for (const api of ["devin-connect", "pi-virtual", "", "ANTHROPIC-MESSAGES", undefined, null, 1]) {
+      assert.equal(isPiBuiltInTransportApi(api), false, String(api));
+    }
+  });
+});
+
+describe("issue #34: forced-retention marker and baseline", () => {
+  test("forcing writes the marker; restore drops it and puts the user value back", () => {
+    const env: Env = { [RETENTION]: "short" };
+    const baseline = captureCacheRetentionEnv(env);
+    requestLongCacheRetention(env, baseline);
+    assert.equal(env[RETENTION], "long");
+    assert.equal(env[MARKER], "1");
+    restoreCacheRetentionEnv(baseline, env);
+    assert.deepEqual(env, { [RETENTION]: "short" });
+  });
+
+  test("a user's own long gets no marker and survives restore", () => {
+    const env: Env = { [RETENTION]: "long" };
+    const baseline = captureCacheRetentionEnv(env);
+    assert.equal(userRequestedLongCacheRetention(baseline), true);
+    requestLongCacheRetention(env, baseline);
+    assert.equal(env[MARKER], undefined);
+    restoreCacheRetentionEnv(baseline, env);
+    assert.deepEqual(env, { [RETENTION]: "long" });
+  });
+
+  test("a long inherited with the marker (child process) counts as unset", () => {
+    const env: Env = { [RETENTION]: "long", [MARKER]: "1" };
+    const baseline = captureCacheRetentionEnv(env);
+    assert.deepEqual(baseline, { wasSet: false, value: undefined });
+    assert.equal(userRequestedLongCacheRetention(baseline), false);
+    const globals: Record<symbol, unknown> = {};
+    assert.deepEqual(getOrCaptureCacheRetentionBaseline(env, globals), { wasSet: false, value: undefined });
+    restoreCacheRetentionEnv(baseline, env);
+    assert.deepEqual(env, {});
+  });
+
+  test("a stale marker next to a non-long value keeps the user's value", () => {
+    const env: Env = { [RETENTION]: "short", [MARKER]: "1" };
+    assert.deepEqual(captureCacheRetentionEnv(env), { wasSet: true, value: "short" });
+  });
+});
+
+describe("issue #34: syncCacheRetentionEnvForModel", () => {
+  async function loadSync() {
+    const jiti = createJiti(join(process.cwd(), "tests", "issue-34-retention-env.test.ts"), { interopDefault: false, moduleCache: false });
+    const sync = await jiti.import<typeof import("../src/retention-sync.ts")>(join(process.cwd(), "src", "retention-sync.ts"));
+    return { sync };
+  }
+
+  for (const [label, start] of [["unset", {}], ["short", { [RETENTION]: "short" }], ["other value", { [RETENTION]: "1h" }]] as const) {
+    test(`devin-connect restores the startup baseline (${label}); anthropic forces long again`, async () => {
+      const { sync } = await loadSync();
+      const env: Env = { ...start };
+      const baseline = captureCacheRetentionEnv(env);
+      requestLongCacheRetention(env, baseline); // module-load state
+      assert.equal(sync.syncCacheRetentionEnvForModel(devin as any, undefined, env, baseline).reason, "extension-api");
+      assert.deepEqual(env, { ...start });
+      const decision = sync.syncCacheRetentionEnvForModel(anthropic as any, undefined, env, baseline);
+      assert.deepEqual(decision, { forceLong: true, reason: "built-in-api", api: "anthropic-messages" });
+      assert.equal(env[RETENTION], "long");
+      assert.equal(env[MARKER], "1");
+      sync.syncCacheRetentionEnvForModel(devin as any, undefined, env, baseline);
+      assert.deepEqual(env, { ...start });
+    });
+  }
+
+  test("a user's own long is never removed, even for devin", async () => {
+    const { sync } = await loadSync();
+    const env: Env = { [RETENTION]: "long" };
+    const baseline = captureCacheRetentionEnv(env);
+    sync.syncCacheRetentionEnvForModel(devin as any, undefined, env, baseline);
+    assert.deepEqual(env, { [RETENTION]: "long" });
+    sync.syncCacheRetentionEnvForModel(anthropic as any, undefined, env, baseline);
+    assert.deepEqual(env, { [RETENTION]: "long" });
+  });
+
+  test("a marker-inherited long is treated as unset and removed for devin", async () => {
+    const { sync } = await loadSync();
+    const env: Env = { [RETENTION]: "long", [MARKER]: "1" };
+    const baseline = captureCacheRetentionEnv(env);
+    sync.syncCacheRetentionEnvForModel(devin as any, undefined, env, baseline);
+    assert.deepEqual(env, {});
+  });
+
+  test("native virtual selections keep forcing long (fail-open)", async () => {
+    const { sync } = await loadSync();
+    const env: Env = {};
+    const baseline = captureCacheRetentionEnv(env);
+    assert.equal(sync.syncCacheRetentionEnvForModel(virtual as any, undefined, env, baseline).reason, "native-virtual");
+    assert.equal(env[RETENTION], "long");
+  });
+
+  test("disabled optimizer restores the baseline for every model", async () => {
+    const { sync } = await loadSync();
+    const env: Env = { [RETENTION]: "short" };
+    const baseline = captureCacheRetentionEnv(env);
+    for (const current of [anthropic, devin, virtual, undefined]) {
+      requestLongCacheRetention(env, baseline);
+      assert.equal(sync.syncCacheRetentionEnvForModel(current as any, undefined, env, baseline, false).reason, "disabled");
+      assert.deepEqual(env, { [RETENTION]: "short" });
+    }
+  });
+
+  test("a legacy route snapshot is judged by its physical model", async () => {
+    const { sync } = await loadSync();
+    const symbol = Symbol.for("pi.routing.registry.v1");
+    const original = (globalThis as any)[symbol];
+    const routerModel = model("legacy-router", "auto", "openai-completions");
+    const ctx = {
+      sessionManager: { getSessionId: () => "s", getBranch: () => [] },
+      modelRegistry: { find: (p: string, id: string) => (p === "devin" && id === devin.id ? devin : undefined), getAvailable: () => [], getAll: () => [] },
+    };
+    try {
+      (globalThis as any)[symbol] = {
+        version: 1,
+        registerRouter: () => () => undefined,
+        getRouter: (provider: string) => provider === "legacy-router"
+          ? { resolveActiveRoute: () => ({ provider: "devin", modelId: devin.id, api: "devin-connect" }) }
+          : undefined,
+      };
+      const env: Env = {};
+      const baseline = captureCacheRetentionEnv(env);
+      const decision = sync.syncCacheRetentionEnvForModel(routerModel as any, ctx as any, env, baseline);
+      assert.equal(decision.reason, "extension-api", JSON.stringify(decision));
+      assert.equal(decision.api, "devin-connect");
+      assert.deepEqual(env, {});
+    } finally {
+      if (original === undefined) delete (globalThis as any)[symbol];
+      else (globalThis as any)[symbol] = original;
+    }
+  });
+});
+
+describe("issue #34: extension hooks and command", () => {
+  const ENV_NAMES = ["PI_CODING_AGENT_DIR", RETENTION, MARKER, "PI_CACHE_OPTIMIZER_FOOTER_MODE"];
+
+  async function withHarness(startEnv: Env, run: (h: Awaited<ReturnType<typeof loadHarness>>) => Promise<void>) {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cache-issue34-"));
+    const saved = new Map(ENV_NAMES.map((name) => [name, process.env[name]]));
+    const globals = globalThis as Record<symbol, unknown>;
+    const savedBaseline = globals[PI_CACHE_RETENTION_BASELINE_SYMBOL];
+    for (const name of ENV_NAMES) delete process.env[name];
+    Object.assign(process.env, startEnv);
+    process.env.PI_CODING_AGENT_DIR = dir;
+    // The startup baseline is per process; capture this case's own.
+    delete globals[PI_CACHE_RETENTION_BASELINE_SYMBOL];
+    let harness: Awaited<ReturnType<typeof loadHarness>> | undefined;
+    try {
+      harness = await loadHarness();
+      await run(harness);
+    } finally {
+      try { await harness?.close(); } finally {
+        for (const [name, value] of saved) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+        if (savedBaseline === undefined) delete globals[PI_CACHE_RETENTION_BASELINE_SYMBOL];
+        else globals[PI_CACHE_RETENTION_BASELINE_SYMBOL] = savedBaseline;
+        await rm(dir, { recursive: true, force: true });
+      }
+    }
+  }
+
+  async function loadHarness() {
+    const jiti = createJiti(join(process.cwd(), "tests", "issue-34-retention-env.test.ts"), { interopDefault: false, moduleCache: false });
+    const loaded = await jiti.import<typeof import("../index.ts")>(join(process.cwd(), "index.ts"));
+    const hooks = new Map<string, Hook>();
+    const commands = new Map<string, { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }>();
+    loaded.default({
+      on(name: string, handler: Hook) { hooks.set(name, handler); },
+      registerCommand(name: string, command: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> }) { commands.set(name, command); },
+    } as unknown as ExtensionAPI);
+    const notices: string[] = [];
+    const ctx: Record<string, unknown> = {
+      model: anthropic, mode: "json", hasUI: false,
+      sessionManager: { getSessionId: () => "issue34-session", getBranch: () => [] },
+      modelRegistry: { find: () => undefined, getAvailable: () => [], getAll: () => [] },
+      ui: { notify: (text: string) => notices.push(text), setStatus() {} },
+    };
+    const hook = async (name: string, event: unknown = {}) => {
+      const handler = hooks.get(name);
+      assert.ok(handler, `Missing hook ${name}`);
+      return await handler(event, ctx as unknown as ExtensionContext);
+    };
+    const command = async (args: string) => {
+      await commands.get("cache-optimizer")!.handler(args, ctx as unknown as ExtensionCommandContext);
+    };
+    const select = async (next: unknown) => {
+      ctx.model = next;
+      await hook("model_select", { model: next, source: "set" });
+    };
+    let closed = false;
+    const close = async () => { if (!closed) { closed = true; await hook("session_shutdown"); } };
+    return { loaded, I: loaded.__internals_for_tests, ctx, notices, hook, command, select, close };
+  }
+
+  async function start(h: Awaited<ReturnType<typeof loadHarness>>, current: unknown) {
+    h.ctx.model = current;
+    await h.hook("session_start", { reason: "startup" });
+    await h.I.waitForStatsRestore();
+  }
+
+  test("pi-devin stand-in reads short after session_start / model_select / turn_start on a devin model", async () => {
+    await withHarness({}, async (h) => {
+      // Module load still forces long.
+      assert.equal(process.env[RETENTION], "long");
+      await start(h, devin);
+      assert.equal(devinResolveRetention({}), "short");
+      assert.doesNotThrow(() => devinStream(false));
+
+      await h.select(anthropic);
+      await h.hook("turn_start", { turnIndex: 0, timestamp: Date.now() });
+      assert.equal(process.env[RETENTION], "long");
+      assert.equal(process.env[MARKER], "1");
+
+      await h.select(devin);
+      assert.equal(devinResolveRetention({}), "short");
+      // Something else forced long between hooks; turn_start corrects it.
+      process.env[RETENTION] = "long";
+      await h.hook("turn_start", { turnIndex: 1, timestamp: Date.now() });
+      assert.equal(devinResolveRetention({}), "short");
+      assert.doesNotThrow(() => devinStream(false));
+      // before_provider_headers is the last sync point.
+      process.env[RETENTION] = "long";
+      h.hook("before_provider_headers", { headers: {} });
+      assert.equal(devinResolveRetention({}), "short");
+      assert.equal(process.env[MARKER], undefined);
+    });
+  });
+
+  test("a user's short value is restored, not deleted, for devin", async () => {
+    await withHarness({ [RETENTION]: "short" }, async (h) => {
+      await start(h, devin);
+      assert.equal(process.env[RETENTION], "short");
+      await h.select(anthropic);
+      assert.equal(process.env[RETENTION], "long");
+      await h.select(devin);
+      assert.equal(process.env[RETENTION], "short");
+    });
+  });
+
+  test("a user's own long is kept for devin and doctor warns about it", async () => {
+    await withHarness({ [RETENTION]: "long" }, async (h) => {
+      await start(h, devin);
+      assert.equal(process.env[RETENTION], "long");
+      assert.equal(process.env[MARKER], undefined);
+      await h.command("doctor");
+      assert.match(h.notices.at(-1) ?? "", /extension provider api devin-connect may reject long retention/);
+    });
+  });
+
+  test("a marker-inherited long (child of a forcing parent) is treated as unset", async () => {
+    await withHarness({ [RETENTION]: "long", [MARKER]: "1" }, async (h) => {
+      await start(h, devin);
+      assert.equal(process.env[RETENTION], undefined);
+      assert.equal(process.env[MARKER], undefined);
+      await h.command("doctor");
+      const doctor = h.notices.at(-1) ?? "";
+      assert.match(doctor, /long retention: not forced for extension provider api devin-connect/);
+      assert.doesNotMatch(doctor, /may reject long retention/);
+      // The prompt_cache_retention gate must not see a user-requested long either.
+      await h.select(model("proxy", "gpt-x", "openai-completions"));
+      const result = await h.hook("before_provider_request", { payload: { model: "gpt-x", prompt_cache_retention: "24h" } }) as Record<string, unknown> | undefined;
+      assert.ok(result && !("prompt_cache_retention" in result));
+    });
+  });
+
+  test("/cache-optimizer disable and enable sync by the current model, including enable on devin", async () => {
+    await withHarness({}, async (h) => {
+      await start(h, anthropic);
+      assert.equal(process.env[RETENTION], "long");
+      await h.command("disable");
+      assert.equal(process.env[RETENTION], undefined);
+      assert.equal(process.env[MARKER], undefined);
+      await h.command("enable");
+      assert.equal(process.env[RETENTION], "long");
+      assert.equal(process.env[MARKER], "1");
+
+      await h.select(devin);
+      await h.command("disable");
+      assert.equal(process.env[RETENTION], undefined);
+      await h.command("enable");
+      assert.equal(process.env[RETENTION], undefined);
+      assert.doesNotThrow(() => devinStream(false));
+      await h.command("doctor");
+      assert.match(h.notices.at(-1) ?? "", /long retention: not forced for extension provider api devin-connect/);
+    });
+  });
+
+  test("native virtual selections keep forcing long", async () => {
+    await withHarness({}, async (h) => {
+      await start(h, virtual);
+      assert.equal(process.env[RETENTION], "long");
+      await h.hook("turn_start", { turnIndex: 0, timestamp: Date.now() });
+      assert.equal(process.env[RETENTION], "long");
+    });
+  });
+
+  test("before_agent_start publishes a cache hint whose cacheRetention matches the synced value", async () => {
+    await withHarness({}, async (h) => {
+      await start(h, anthropic);
+      const hints: Array<Record<string, unknown>> = [];
+      const service = (globalThis as any)[h.I.PI_CACHE_HINTS_SYMBOL];
+      const readHint = () => {
+        const hint = service?.getHints?.({});
+        if (hint) hints.push(hint);
+        return hint as Record<string, unknown> | undefined;
+      };
+      const event = { prompt: "hi", systemPrompt: "You are Pi.", systemPromptOptions: { skills: [] } };
+
+      // A stale forced long left over from an earlier model must not leak into
+      // a devin hint: the sync runs before the hint is built.
+      h.ctx.model = devin;
+      process.env[RETENTION] = "long";
+      await h.hook("before_agent_start", event);
+      assert.equal(process.env[RETENTION], undefined);
+      assert.equal(readHint()?.cacheRetention, undefined);
+
+      h.ctx.model = anthropic;
+      await h.hook("before_agent_start", event);
+      assert.equal(process.env[RETENTION], "long");
+      assert.equal(readHint()?.cacheRetention, "long");
+      assert.equal(hints.length, 2, "cache hints service exposes the latest hint");
+    });
+  });
+});

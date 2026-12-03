@@ -9,6 +9,42 @@ export const PI_CACHE_RETENTION_ENV = "PI_CACHE_RETENTION";
 
 export const LONG_CACHE_RETENTION_VALUE = "long";
 
+/**
+ * Marker written next to PI_CACHE_RETENTION=long whenever this extension forced
+ * it (issue #34). Child processes inherit both variables; the marker tells their
+ * baseline capture that the inherited `long` was the parent optimizer's side
+ * effect, not the user's own setting.
+ */
+export const PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV = "PI_CACHE_OPTIMIZER_FORCED_RETENTION";
+
+export const PI_CACHE_OPTIMIZER_FORCED_RETENTION_VALUE = "1";
+
+/**
+ * Pi's built-in transports (`KnownApi` in @earendil-works/pi-ai). Only these
+ * resolve PI_CACHE_RETENTION the way this extension expects; an extension
+ * provider (any other api, e.g. pi-devin's "devin-connect") may read the
+ * variable with its own rules and reject `long` (issue #34). Kept in sync with
+ * the installed pi-ai by a contract test.
+ */
+export const PI_BUILT_IN_TRANSPORT_APIS = [
+  "openai-completions",
+  "mistral-conversations",
+  "openai-responses",
+  "azure-openai-responses",
+  "openai-codex-responses",
+  "anthropic-messages",
+  "bedrock-converse-stream",
+  "google-generative-ai",
+  "google-vertex",
+  "pi-messages",
+] as const;
+
+const PI_BUILT_IN_TRANSPORT_API_SET: ReadonlySet<string> = new Set(PI_BUILT_IN_TRANSPORT_APIS);
+
+export function isPiBuiltInTransportApi(api: unknown): boolean {
+  return typeof api === "string" && PI_BUILT_IN_TRANSPORT_API_SET.has(api);
+}
+
 export const PI_CACHE_RETENTION_BASELINE_SYMBOL = Symbol.for("pi.cache.optimizer.retention-baseline.v1");
 
 export type CacheRetentionBaselineV1 = {
@@ -16,25 +52,52 @@ export type CacheRetentionBaselineV1 = {
   snapshot: CacheRetentionEnvSnapshot;
 };
 
+/** True when the env's `long` was forced by this extension (here or in a parent process). */
+export function isOptimizerForcedCacheRetention(env: MutableEnv = process.env): boolean {
+  return env[PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV] === PI_CACHE_OPTIMIZER_FORCED_RETENTION_VALUE &&
+    env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE;
+}
+
+/**
+ * The user's own PI_CACHE_RETENTION. A `long` carrying the forced-retention
+ * marker was inherited from a parent Pi whose optimizer forced it, so it counts
+ * as unset (issue #34).
+ */
 export function captureCacheRetentionEnv(env: MutableEnv = process.env): CacheRetentionEnvSnapshot {
+  if (isOptimizerForcedCacheRetention(env)) return { wasSet: false, value: undefined };
   return {
     wasSet: Object.prototype.hasOwnProperty.call(env, PI_CACHE_RETENTION_ENV),
     value: env[PI_CACHE_RETENTION_ENV],
   };
 }
 
-export function requestLongCacheRetention(env: MutableEnv = process.env): void {
-  if (!env[PI_CACHE_RETENTION_ENV] || env[PI_CACHE_RETENTION_ENV] !== LONG_CACHE_RETENTION_VALUE) {
+/**
+ * Force PI_CACHE_RETENTION=long. The marker is written only when the long value
+ * is the optimizer's own doing; a user who started Pi with `long` keeps an
+ * unmarked value.
+ */
+export function requestLongCacheRetention(
+  env: MutableEnv = process.env,
+  baseline: CacheRetentionEnvSnapshot = STARTUP_CACHE_RETENTION_ENV,
+): void {
+  if (env[PI_CACHE_RETENTION_ENV] !== LONG_CACHE_RETENTION_VALUE) {
     env[PI_CACHE_RETENTION_ENV] = LONG_CACHE_RETENTION_VALUE;
+  }
+  if (userRequestedLongCacheRetention(baseline)) {
+    delete env[PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV];
+  } else {
+    env[PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV] = PI_CACHE_OPTIMIZER_FORCED_RETENTION_VALUE;
   }
 }
 
+/** Put the user's startup value back and drop the forced-retention marker. */
 export function restoreCacheRetentionEnv(snapshot: CacheRetentionEnvSnapshot, env: MutableEnv = process.env): void {
   if (snapshot.wasSet) {
     env[PI_CACHE_RETENTION_ENV] = snapshot.value;
   } else {
     delete env[PI_CACHE_RETENTION_ENV];
   }
+  delete env[PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV];
 }
 
 /**
@@ -84,7 +147,11 @@ export function decidePromptCacheRetention(input: PromptCacheRetentionGateInput)
   return { keep: false, reason: "unverified-endpoint" };
 }
 
-/** True when PI_CACHE_RETENTION=long was already set before this extension loaded. */
+/**
+ * True when PI_CACHE_RETENTION=long was already set before this extension
+ * loaded, and not merely inherited from a parent optimizer (see
+ * captureCacheRetentionEnv).
+ */
 export function userRequestedLongCacheRetention(snapshot: CacheRetentionEnvSnapshot = STARTUP_CACHE_RETENTION_ENV): boolean {
   return snapshot.wasSet && snapshot.value === LONG_CACHE_RETENTION_VALUE;
 }
@@ -146,7 +213,8 @@ export const STARTUP_CACHE_RETENTION_ENV = getOrCaptureCacheRetentionBaseline();
  *
  * What it does:
  * 1. Reorders Pi's system prompt so stable content is sent before dynamic context.
- * 2. Sets PI_CACHE_RETENTION=long at extension load time.
+ * 2. Sets PI_CACHE_RETENTION=long at extension load time; session and request
+ *    hooks then keep it only for Pi built-in transports (issue #34).
  * 3. Warns once for provider/model cache compat gaps where the signal is conservative.
  * 4. Shows lightweight persisted provider-specific cache stats in Pi's footer.
  * 5. Offers disabled-by-default deterministic built-in tool ordering when
@@ -158,6 +226,7 @@ export const STARTUP_CACHE_RETENTION_ENV = getOrCaptureCacheRetentionBaseline();
 
 // ============================================================
 // Automatically request long prompt-cache retention when Pi supports it.
-// /cache-optimizer disable restores the startup value for this Pi process.
+// syncCacheRetentionEnvForModel (src/retention-sync.ts) restores the startup
+// value for extension-provider apis and when /cache-optimizer disable runs.
 // ============================================================
 requestLongCacheRetention();

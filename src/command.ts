@@ -28,6 +28,7 @@ import { type CacheUsageSample } from "./stats-report.ts";
 import { describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
 import { describePromptCacheRetentionDecision, getLastPromptCacheRetentionDecision, LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_ENV } from "./retention.ts";
 import { buildCacheWarmingDiagnosis, type CacheWarmingSetting } from "./cache-warming.ts";
+import { describeCacheRetentionSyncForDoctor, syncCacheRetentionEnvForModel } from "./retention-sync.ts";
 
 /** First Pi version that honours compat.promptCacheKeyMode. */
 const PROMPT_CACHE_KEY_MODE_SINCE = "1.5.1";
@@ -97,12 +98,16 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
 
       if (subcommand === "enable") {
         setRuntimeOptimizerEnabled(true);
+        // Force long retention only when the current model uses a Pi built-in
+        // transport (issue #34).
+        syncCacheRetentionEnvForModel(selectedModel, cmdCtx);
         await resetCurrentSessionStats();
         await flushPersistCacheStats(cmdCtx);
         await publishStatus(cmdCtx, model);
         cmdCtx.ui.notify(`✅ Pi Cache Optimizer enabled for this Pi process. Local footer stats were reset for before/after comparison.\n${formatOptimizerRuntimeMode()}`, "info");
       } else if (subcommand === "disable") {
         setRuntimeOptimizerEnabled(false);
+        syncCacheRetentionEnvForModel(selectedModel, cmdCtx);
         providerRequestStates.length = 0;
         await resetCurrentSessionStats();
         await flushPersistCacheStats(cmdCtx);
@@ -134,7 +139,8 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           : [];
         const kimiBaseUrlLines = buildKimiBaseUrlDoctorLines(model);
         const modelsJsonLintLines = buildModelsJsonLintDoctorLines();
-        const fullDiagnosis = [routeNote, diagnosis, kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
+        const retentionLines = describeCacheRetentionSyncForDoctor(selectedModel, cmdCtx);
+        const fullDiagnosis = [routeNote, diagnosis, ...retentionLines, kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
         cmdCtx.ui.notify(fullDiagnosis, "info");
       } else if (subcommand === "stats") {
         const aggregate = await refreshShardAggregate();
