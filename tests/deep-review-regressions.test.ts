@@ -6,7 +6,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { createJiti } from "jiti";
 import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { derivePromptCacheKey } from "../src/request-payload.ts";
+import { clampPromptCacheKey, derivePromptCacheKey } from "../src/request-payload.ts";
+
+test("long prompt cache keys retain input distinctions", () => {
+  const first = clampPromptCacheKey("a".repeat(64) + "-one");
+  const second = clampPromptCacheKey("a".repeat(64) + "-two");
+  assert.notEqual(first, second);
+  assert.equal(first?.length, 64);
+  assert.equal(second?.length, 64);
+});
 
 function model(id = "gpt-a", provider = "proxy", baseUrl = "https://example.invalid/v1") {
   return {

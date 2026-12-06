@@ -12,7 +12,11 @@ export function clampPromptCacheKey(key: string | undefined): string | undefined
 
   const chars = Array.from(normalized);
   if (chars.length <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH) return normalized;
-  return chars.slice(0, OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH).join("");
+  // Preserve distinctions between long caller-supplied keys. A plain prefix
+  // truncation would make unrelated keys share one provider cache partition.
+  const digest = createHash("sha256").update(normalized, "utf8").digest("hex").slice(0, 16);
+  const prefixLength = OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH - digest.length - 1;
+  return `${chars.slice(0, prefixLength).join("")}-${digest}`;
 }
 
 /**
