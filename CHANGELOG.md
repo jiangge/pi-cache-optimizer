@@ -5,6 +5,16 @@ last version Pi recorded for this package under "Extension Updates". Pi records 
 it sees this file, so notes start with the update after that.
 Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/commits/master).
 
+## [2.10.12] - 2026-12-07
+
+### Fixed
+
+- Anthropic cache controls are now traversed recursively through tools, system and message content (including nested single objects), so cache breakpoints are no longer missed in nested payloads.
+- Stats persistence is deferred after a failed refresh instead of overwriting state without coordination; persistence resumes after the next successful refresh.
+- Model, provider, API and name strings shown in diagnostics are sanitized (control characters stripped, length capped) before display.
+- Command errors and atomic-file cleanup logs now report only fixed error categories or codes, without filesystem paths or details.
+- Rollback backups are bound to their receipts and normalized target paths; rollback validates the backup marker, file mode and owner before restoring.
+
 ## [2.10.11] - 2026-12-03
 
 ### Fixed
