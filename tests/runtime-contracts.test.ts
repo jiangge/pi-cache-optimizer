@@ -804,6 +804,18 @@ describe("OpenAI-compatible request contracts", () => {
 });
 
 describe("Anthropic cache-control TTL safety", () => {
+  test("finds controls in single-block and nested content forms", () => {
+    const payload = {
+      tools: { input_schema: { cache_control: { type: "ephemeral" } } },
+      system: { content: { cache_control: { type: "ephemeral", ttl: "1h" } } },
+      messages: [{ content: { blocks: [{ cache_control: { type: "ephemeral", ttl: "1h" } }] } }],
+    };
+
+    assert.equal(internals.normalizeAnthropicCacheControlTtlOrder(payload), true);
+    assert.equal(payload.system.content.cache_control.ttl, undefined);
+    assert.equal(payload.messages[0].content.blocks[0].cache_control.ttl, undefined);
+  });
+
   test("downgrades every long breakpoint when a short-to-long transition is visible", () => {
     const payload = {
       tools: [{ cache_control: { type: "ephemeral" } }],

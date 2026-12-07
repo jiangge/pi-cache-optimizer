@@ -163,25 +163,26 @@ export function collectAnthropicCacheControlsInWireOrder(payload: unknown): Unkn
   if (!record) return [];
 
   const controls: UnknownRecord[] = [];
-  const collectFromBlock = (value: unknown): void => {
-    const cacheControl = asRecord(asRecord(value)?.cache_control);
+  const collectFromValue = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) collectFromValue(item);
+      return;
+    }
+    const block = asRecord(value);
+    if (!block) return;
+    const cacheControl = asRecord(block.cache_control);
     if (cacheControl?.type === "ephemeral") controls.push(cacheControl);
+    // Pi transports may represent content as a single block or nest block
+    // groups under content. Walk object values so both forms keep wire order.
+    for (const [key, child] of Object.entries(block)) {
+      if (key !== "cache_control") collectFromValue(child);
+    }
   };
 
   // Anthropic processes cache breakpoints in tools → system → messages order.
-  if (Array.isArray(record.tools)) {
-    for (const tool of record.tools) collectFromBlock(tool);
-  }
-  if (Array.isArray(record.system)) {
-    for (const block of record.system) collectFromBlock(block);
-  }
-  if (Array.isArray(record.messages)) {
-    for (const message of record.messages) {
-      const content = asRecord(message)?.content;
-      if (!Array.isArray(content)) continue;
-      for (const block of content) collectFromBlock(block);
-    }
-  }
+  collectFromValue(record.tools);
+  collectFromValue(record.system);
+  collectFromValue(record.messages);
 
   return controls;
 }
