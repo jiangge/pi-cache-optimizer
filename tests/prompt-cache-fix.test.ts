@@ -7,7 +7,7 @@ import { createJiti } from "jiti";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { choosePromptCacheLifetimes, insertJsonProperty, planPromptCacheFix } from "../src/prompt-cache-fix.ts";
 import { parseJsonc } from "../src/jsonc.ts";
-import { composeModelsJsonReceiptRollback, createPromptCacheFixReceipt, parseModelsJsonFixReceipt, validateModelsJsonRollback } from "../src/models-json-fix.ts";
+import { composeModelsJsonReceiptRollback, createPromptCacheFixReceipt, parseModelsJsonFixReceipt, prepareModelsJsonRollback, validateModelsJsonRollback, writeModelsJsonFixReceipt } from "../src/models-json-fix.ts";
 import type { PiModel } from "../src/common.ts";
 
 function claude(overrides: Record<string, unknown> = {}): PiModel {
@@ -139,6 +139,30 @@ describe("prompt-cache receipts and surgical rollback", () => {
     assert.equal(receipt.version, 2);
     assert.deepEqual(receipt.promptCacheAdded, { short: 300, long: 3600 });
     assert.deepEqual(parseModelsJsonFixReceipt(JSON.parse(JSON.stringify(receipt))), receipt);
+  });
+
+  test("binds rollback to the backup marker, target path and backup mode", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cache-receipt-binding-"));
+    const modelsPath = join(dir, "models.json");
+    const receiptPath = join(dir, "pi-cache-optimizer-fix-receipt.json");
+    const backupPath = join(dir, "models.json.backup-cache-optimizer-binding");
+    const fixed = plan.modifiedText;
+    try {
+      await writeFile(modelsPath, fixed, { encoding: "utf8", mode: 0o600 });
+      await writeFile(backupPath, CUSTOM, { encoding: "utf8", mode: 0o600 });
+      const bound = createPromptCacheFixReceipt(CUSTOM, fixed, "proxy", "claude-sonnet-5", plan.placement, plan.promptCache, plan.targetExistedBefore, backupPath, 1);
+      assert.ok(bound?.targetPath && bound.backupMarker);
+      await writeModelsJsonFixReceipt(bound, receiptPath);
+      const snapshot = JSON.parse(await readFile(receiptPath, "utf8"));
+      snapshot.targetPath = join(dir, "other", "models.json");
+      await writeFile(receiptPath, JSON.stringify(snapshot), "utf8");
+      const parsed = parseModelsJsonFixReceipt(snapshot);
+      assert.ok(parsed);
+      const rollback = await prepareModelsJsonRollback({ receipt: parsed, receiptPath, hash: "", identity: await (await import("node:fs/promises")).lstat(receiptPath) } as any, modelsPath);
+      assert.equal("error" in rollback, true);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 
   test("rejects malformed version 2 receipts", () => {

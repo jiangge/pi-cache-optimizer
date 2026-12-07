@@ -60,6 +60,10 @@ export type ModelsJsonFixReceiptV1 = {
   backupFile: string;
   createdAt: number;
   appliedAt: number;
+  /** New receipts bind the backup to this normalized target path. */
+  targetPath?: string;
+  /** Sidecar marker filename proving backup ownership and mode. */
+  backupMarker?: string;
   status?: "rolled_back";
   rolledBackAt?: number;
 };

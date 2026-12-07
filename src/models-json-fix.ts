@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
-import { chmod, copyFile, link, lstat, mkdir, readFile, rename, unlink } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { chmod, copyFile, link, lstat, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join, resolve } from "node:path";
 import { type FileIdentity, atomicReplaceTextFilePreservingMode, atomicRestoreFileFromBackup, backupTimestamp, hashText, readRegularTextFile, sameFileIdentity, uniqueTempPath, validateAtomicTarget, withModelsJsonTransactionLock, writeFileExclusiveDurable } from "./atomic-fs.ts";
 import { LOG_PREFIX, type PiModel, asRecord, getErrorCode } from "./common.ts";
 import { findLastExactModelDefinition, resolveEffectiveCompatFromConfig } from "./compat-config.ts";
@@ -1533,7 +1533,7 @@ export function parseModelsJsonFixReceipt(value: unknown): ModelsJsonFixReceiptV
   const allowedKeys = new Set([
     "version", "kind", "transactionId", "provider", "modelId", "placement",
     "targetExistedBefore", "changedKeys", "promptCacheAdded", "baseUrlChange", "beforeHash", "afterHash", "backupFile",
-    "createdAt", "appliedAt", "status", "rolledBackAt",
+    "createdAt", "appliedAt", "targetPath", "backupMarker", "status", "rolledBackAt",
   ]);
   if (Object.keys(record).some((key) => !allowedKeys.has(key))) return undefined;
   if (!isSafeReceiptText(record.transactionId) || !isSafeReceiptText(record.provider) || !isSafeReceiptText(record.modelId)) return undefined;
@@ -1541,6 +1541,8 @@ export function parseModelsJsonFixReceipt(value: unknown): ModelsJsonFixReceiptV
   if (!isSha256(record.beforeHash) || !isSha256(record.afterHash) || record.beforeHash === record.afterHash) return undefined;
   if (!isSafeReceiptText(record.backupFile) || basename(record.backupFile) !== record.backupFile || record.backupFile.includes("..")) return undefined;
   if (!/^models\.json\.backup-cache-optimizer-/.test(record.backupFile)) return undefined;
+  if (record.targetPath !== undefined && (!isSafeReceiptText(record.targetPath) || !resolve(record.targetPath).endsWith("/models.json"))) return undefined;
+  if (record.backupMarker !== undefined && (!isSafeReceiptText(record.backupMarker) || basename(record.backupMarker) !== record.backupMarker || !record.backupMarker.endsWith(".owner"))) return undefined;
   const beforeHash = typeof record.beforeHash === "string" ? record.beforeHash.toLowerCase() : "";
   const afterHash = typeof record.afterHash === "string" ? record.afterHash.toLowerCase() : "";
   if (beforeHash === afterHash) return undefined;
@@ -1598,6 +1600,8 @@ export function parseModelsJsonFixReceipt(value: unknown): ModelsJsonFixReceiptV
     beforeHash,
     afterHash,
     backupFile: record.backupFile,
+    ...(record.targetPath ? { targetPath: resolve(record.targetPath) } : {}),
+    ...(record.backupMarker ? { backupMarker: record.backupMarker } : {}),
     createdAt: Number(record.createdAt),
     appliedAt: Number(record.appliedAt),
     ...(record.status === "rolled_back" ? { status: "rolled_back", rolledBackAt: Number(record.rolledBackAt) } : {}),
@@ -1606,6 +1610,50 @@ export function parseModelsJsonFixReceipt(value: unknown): ModelsJsonFixReceiptV
 
 export function receiptBackupPath(receipt: ModelsJsonFixReceiptV1, receiptPath: string = FIX_RECEIPT_PATH): string {
   return join(dirname(receiptPath), receipt.backupFile);
+}
+
+function receiptBinding(backupPath: string): { targetPath: string; backupMarker: string } {
+  const backupFile = basename(backupPath);
+  return { targetPath: resolve(dirname(backupPath), "models.json"), backupMarker: `.pi-cache-optimizer-${backupFile}.owner` };
+}
+
+async function validateReceiptBackupBinding(
+  receipt: ModelsJsonFixReceiptV1,
+  modelsPath: string,
+  receiptPath: string,
+): Promise<string | undefined> {
+  if (!receipt.targetPath || !receipt.backupMarker) return undefined;
+  const expectedTarget = resolve(modelsPath);
+  const expectedDir = dirname(expectedTarget);
+  if (resolve(receipt.targetPath) !== expectedTarget || resolve(dirname(receiptPath)) !== expectedDir) {
+    return "fix receipt target path is not bound to the active models.json";
+  }
+  const backupPath = join(expectedDir, receipt.backupFile);
+  const markerPath = join(expectedDir, receipt.backupMarker);
+  let backupInfo: Awaited<ReturnType<typeof lstat>>;
+  let markerInfo: Awaited<ReturnType<typeof lstat>>;
+  try {
+    backupInfo = await lstat(backupPath);
+    markerInfo = await lstat(markerPath);
+  } catch {
+    return "fix backup ownership marker is missing";
+  }
+  if (backupInfo.isSymbolicLink() || !backupInfo.isFile() || markerInfo.isSymbolicLink() || !markerInfo.isFile()) {
+    return "fix backup ownership files are not regular files";
+  }
+  if ((markerInfo.mode & 0o777) !== 0o600) return "fix backup ownership marker has unsafe permissions";
+  try {
+    const marker = JSON.parse(await readFile(markerPath, "utf8")) as Record<string, unknown>;
+    if (marker.transactionId !== receipt.transactionId || marker.targetPath !== expectedTarget || marker.backupFile !== receipt.backupFile) {
+      return "fix backup ownership marker does not match the receipt";
+    }
+    if (marker.mode !== (backupInfo.mode & 0o7777) || (marker.uid ?? null) !== (backupInfo.uid ?? null)) {
+      return "fix backup mode or creator does not match the ownership marker";
+    }
+  } catch {
+    return "fix backup ownership marker is invalid";
+  }
+  return undefined;
 }
 
 export async function writeModelsJsonFixReceipt(
@@ -1630,6 +1678,21 @@ export async function writeModelsJsonFixReceipt(
     if (getErrorCode(error) !== "ENOENT") throw error;
   }
   const mode = 0o600;
+  const binding = receipt.targetPath && receipt.backupMarker
+    ? receiptBinding(join(dirname(receiptPath), receipt.backupFile))
+    : undefined;
+  const backupPath = join(dirname(receiptPath), receipt.backupFile);
+  if (binding) {
+    const backupInfo = await lstat(backupPath);
+    if (backupInfo.isSymbolicLink() || !backupInfo.isFile()) throw new Error("fix backup is not a regular file");
+    if (receipt.targetPath !== binding.targetPath || receipt.backupMarker !== binding.backupMarker) {
+      throw new Error("fix receipt backup binding is invalid");
+    }
+    const markerPath = join(dirname(receiptPath), binding.backupMarker);
+    const marker = JSON.stringify({ transactionId: receipt.transactionId, targetPath: binding.targetPath, backupFile: receipt.backupFile, mode: backupInfo.mode & 0o7777, uid: backupInfo.uid ?? null }) + "\n";
+    await writeFile(markerPath, marker, { encoding: "utf8", mode, flag: "w" });
+    await chmod(markerPath, mode);
+  }
 
   const tempPath = uniqueTempPath(receiptPath, "receipt");
   try {
@@ -1865,6 +1928,7 @@ export function createPromptCacheFixReceipt(
     beforeHash: hashText(originalText),
     afterHash: hashText(modifiedText),
     backupFile,
+    ...(backupPath.startsWith("/") ? receiptBinding(backupPath) : {}),
     createdAt: now,
     appliedAt: now,
   });
@@ -1959,6 +2023,7 @@ export function createBaseUrlFixReceipt(
     beforeHash: hashText(originalText),
     afterHash: hashText(modifiedText),
     backupFile,
+    ...(backupPath.startsWith("/") ? receiptBinding(backupPath) : {}),
     createdAt: now,
     appliedAt: now,
   });
@@ -2004,6 +2069,7 @@ export function createModelsJsonFixReceipt(
     beforeHash: hashText(originalText),
     afterHash: hashText(modifiedText),
     backupFile,
+    ...(backupPath.startsWith("/") ? receiptBinding(backupPath) : {}),
     createdAt: now,
     appliedAt: now,
   };
@@ -2138,6 +2204,8 @@ export async function prepareModelsJsonRollback(
     return { error: "models.json is missing or is not a regular file; no changes were made." };
   }
   const currentHash = hashText(current.text);
+  const bindingError = await validateReceiptBackupBinding(receipt, modelsPath, receiptSnapshot.receiptPath);
+  if (bindingError) return { error: bindingError };
   const originalBackupPath = join(dirname(modelsPath), receipt.backupFile);
   const rollbackBackupPath = createRollbackBackupPath(modelsPath);
 
