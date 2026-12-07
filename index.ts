@@ -532,6 +532,10 @@ export default function (pi: ExtensionAPI) {
   let cacheStatsLegacyFamily: Partial<Record<CacheProviderId, CacheStats>> = emptyAllCacheStats();
   let lastStatusText: string | undefined;
   let persistenceWarningShown = false;
+  // A failed pre-persist refresh means the local epoch/snapshot may be stale.
+  // Keep the in-memory counters pending instead of overwriting the shard with
+  // a view that was not reconciled against other Pi processes.
+  let statsPersistPending = false;
   let persistTimer: ReturnType<typeof setTimeout> | null = null;
   let shardRefreshTimer: ReturnType<typeof setTimeout> | null = null;
   let shardWatcher: StatsWatchHandle | undefined;
@@ -1365,13 +1369,16 @@ export default function (pi: ExtensionAPI) {
   }
 
   function persistCacheStats(ctx?: ExtensionContext, lifecycleState: "active" | "closed" = "active"): Promise<void> {
+    if (statsPersistPending) return Promise.resolve();
     const shard = buildCurrentStatsShard(lifecycleState);
     const path = instanceShardPath;
     return enqueuePersist(async () => {
       try {
         await writeStatsShardV7(path, shard);
         if (path === instanceShardPath) recordPersistedOwnShard(shard);
+        if (path === instanceShardPath) statsPersistPending = false;
       } catch (error) {
+        statsPersistPending = true;
         console.warn(`${LOG_PREFIX}: failed to persist cache stats shard`, error);
         if (!persistenceWarningShown) {
           persistenceWarningShown = true;
@@ -1409,12 +1416,18 @@ export default function (pi: ExtensionAPI) {
     // counters under an old epoch even though aggregation already hid them.
     // A refresh that fails (a persistent read error) must not cost the
     // persist: write the counters under the epochs known so far.
+    let refreshBeforePersistOk = true;
     try {
       await refreshShardAggregate();
     } catch (error) {
+      refreshBeforePersistOk = false;
+      statsPersistPending = true;
       console.warn(`${LOG_PREFIX}: footer stats refresh before persisting failed`, error);
     }
-    await persistCacheStats(ctx, lifecycleState);
+    if (refreshBeforePersistOk) {
+      statsPersistPending = false;
+      await persistCacheStats(ctx, lifecycleState);
+    }
     try {
       await refreshShardAggregate();
     } catch (error) {
