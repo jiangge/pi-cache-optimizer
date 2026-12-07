@@ -39,6 +39,18 @@ export function getErrorCode(error: unknown): string | undefined {
     : undefined;
 }
 
+/** Return a user-facing error summary without exposing filesystem paths. */
+export function formatErrorForUser(error: unknown): string {
+  const code = getErrorCode(error);
+  return code ? `operation failed (${code})` : "operation failed";
+}
+
+/** Return a bounded log summary for cleanup failures. */
+export function formatErrorForLog(error: unknown): string {
+  const code = getErrorCode(error);
+  return code ? `error code ${code}` : "unknown error";
+}
+
 export function isProcessAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {

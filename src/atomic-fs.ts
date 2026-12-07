@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants as fsConstants } from "node:fs";
 import { chmod, copyFile, link, lstat, mkdir, open, readFile, rename, unlink, writeFile } from "node:fs/promises";
-import { LOG_PREFIX, asRecord, getErrorCode, isProcessAlive } from "./common.ts";
+import { LOG_PREFIX, asRecord, formatErrorForLog, getErrorCode, isProcessAlive } from "./common.ts";
 import { MODELS_TRANSACTION_LOCK_PATH, MODELS_TRANSACTION_LOCK_STALE_MS, MODELS_TRANSACTION_LOCK_WAIT_MS, STATE_DIR } from "./paths.ts";
 
 /**
@@ -128,7 +128,7 @@ export async function atomicReplaceTextFilePreservingMode(
       await unlink(tempPath);
     } catch (cleanupError) {
       if (getErrorCode(cleanupError) !== "ENOENT") {
-        console.warn(`${LOG_PREFIX}: failed to remove temporary models.json file`, cleanupError);
+        console.warn(`${LOG_PREFIX}: failed to remove temporary models.json file (${formatErrorForLog(cleanupError)})`);
       }
     }
     throw error;
@@ -156,14 +156,14 @@ export async function atomicCreateTextFileNoReplace(
     if (beforeLink) await beforeLink();
     await link(tempPath, targetPath);
     await unlink(tempPath).catch((cleanupError) => {
-      console.warn(`${LOG_PREFIX}: committed config file but failed to remove its temporary hard link`, cleanupError);
+      console.warn(`${LOG_PREFIX}: committed config file but failed to remove its temporary hard link (${formatErrorForLog(cleanupError)})`);
     });
   } catch (error) {
     try {
       await unlink(tempPath);
     } catch (cleanupError) {
       if (getErrorCode(cleanupError) !== "ENOENT") {
-        console.warn(`${LOG_PREFIX}: failed to remove temporary config file`, cleanupError);
+        console.warn(`${LOG_PREFIX}: failed to remove temporary config file (${formatErrorForLog(cleanupError)})`);
       }
     }
     throw error;
@@ -217,7 +217,7 @@ export async function atomicRestoreFileFromBackup(
       await unlink(tempPath);
     } catch (cleanupError) {
       if (getErrorCode(cleanupError) !== "ENOENT") {
-        console.warn(`${LOG_PREFIX}: failed to remove temporary restore file`, cleanupError);
+        console.warn(`${LOG_PREFIX}: failed to remove temporary restore file (${formatErrorForLog(cleanupError)})`);
       }
     }
     throw error;
@@ -299,7 +299,7 @@ export async function withModelsJsonTransactionLock<T>(operation: () => Promise<
       }
     } catch (error) {
       if (getErrorCode(error) !== "ENOENT") {
-        console.warn(`${LOG_PREFIX}: failed to remove models.json transaction lock`, error);
+        console.warn(`${LOG_PREFIX}: failed to remove models.json transaction lock (${formatErrorForLog(error)})`);
       }
     }
   }

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createJiti } from "jiti";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
-import { safeDisplayText } from "../src/common.ts";
+import { formatErrorForLog, formatErrorForUser, safeDisplayText } from "../src/common.ts";
 import type { PiModel } from "../src/common.ts";
 import { buildFixSuggestion, buildCompatDiagnosis, buildDoctorDiagnosis, describeRouterChannelDiagnostics, isCompatCheckApplicable } from "../src/diagnostics.ts";
 import { describeMissingCacheCompatForModel, describeMissingOpenAICompatibleProxyCompat } from "../src/compat-advice.ts";
@@ -19,6 +19,12 @@ import { parseJsonc } from "../src/jsonc.ts";
 test("safe display text removes terminal control characters and bounds metadata", () => {
   assert.equal(safeDisplayText("proxy\u001b[31m\nmodel"), "proxy [31m model");
   assert.equal(safeDisplayText("x".repeat(200)).length, 160);
+});
+
+test("error summaries omit local paths", () => {
+  const error = Object.assign(new Error("/home/user/.pi/models.json: permission denied"), { code: "EACCES" });
+  assert.equal(formatErrorForUser(error), "operation failed (EACCES)");
+  assert.equal(formatErrorForLog(error), "error code EACCES");
 });
 
 test("doctor sanitizes untrusted model metadata", () => {

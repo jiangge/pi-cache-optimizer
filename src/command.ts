@@ -5,7 +5,7 @@ import { backupTimestamp, hashText, readRegularTextFile } from "./atomic-fs.ts";
 import { choosePromptCacheLifetimes, planPromptCacheFix, validateWrittenPromptCacheFix } from "./prompt-cache-fix.ts";
 import { buildKimiBaseUrlDoctorLines, diagnoseKimiCodeBaseUrl, planKimiBaseUrlFix, validateWrittenKimiBaseUrlFix } from "./kimi-base-url-fix.ts";
 import { FEATURE_COMMAND_MAP } from "./command-completion.ts";
-import { type PiModel, asRecord } from "./common.ts";
+import { type PiModel, asRecord, formatErrorForUser } from "./common.ts";
 import { describeMissingCacheCompatForModel, getModelsJsonDisplayPath, isAdaptiveThinkingCompatApplicable } from "./compat-advice.ts";
 import { resolveEffectiveCompatFromConfig } from "./compat-config.ts";
 import { isZeroPriceWarmingEnabled, FOOTER_MODE_ENV, type FooterStatsMode, formatOptimizerRuntimeMode, formatPersistentFeatureConfig, persistedFooterStatsMode, readPersistedCacheOptimizerConfig, resetPersistedFeatures, resolveFooterStatsMode, setPersistedCacheOptimizerConfig, setRuntimeOptimizerEnabled, writePersistedFeature, writePersistedFooterMode } from "./config.ts";
@@ -166,7 +166,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             await publishStatus(cmdCtx, model);
             cmdCtx.ui.notify(`✅ ${configKey} set to ${requestedMode}. Persistent config overrides its environment variable.`, "info");
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not update ${configKey}: ${error instanceof Error ? error.message : String(error)}`, "error");
+            cmdCtx.ui.notify(`❌ Could not update ${configKey}: ${formatErrorForUser(error)}`, "error");
           }
           return;
         }
@@ -177,7 +177,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             await publishStatus(cmdCtx, model);
             cmdCtx.ui.notify("✅ Feature configuration reset. Environment variables now apply again.", "info");
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not reset feature configuration: ${error instanceof Error ? error.message : String(error)}`, "error");
+            cmdCtx.ui.notify(`❌ Could not reset feature configuration: ${formatErrorForUser(error)}`, "error");
           }
           return;
         }
@@ -211,7 +211,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
           );
         } catch (error) {
           cmdCtx.ui.notify(
-            `❌ Could not update footer mode config: ${error instanceof Error ? error.message : String(error)}`,
+            `❌ Could not update footer mode config: ${formatErrorForUser(error)}`,
             "error",
           );
         }
@@ -265,7 +265,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             setPersistedCacheOptimizerConfig(readPersistedCacheOptimizerConfig());
             cmdCtx.ui.notify(`✅ Restored prompt_cache_key behavior for ${modelKey(model)}. Run /reload or restart Pi for the change to take effect.`, "info");
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Prompt cache key rollback refused: ${error instanceof Error ? error.message : String(error)}. No changes were made.`, "error");
+            cmdCtx.ui.notify(`❌ Prompt cache key rollback refused: ${formatErrorForUser(error)}. No changes were made.`, "error");
           }
           return;
         }
@@ -474,7 +474,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
               "info",
             );
           } catch (error) {
-            cmdCtx.ui.notify(`❌ Could not save prompt cache key opt-out: ${error instanceof Error ? error.message : String(error)}. No changes were made.`, "error");
+            cmdCtx.ui.notify(`❌ Could not save prompt cache key opt-out: ${formatErrorForUser(error)}. No changes were made.`, "error");
           }
           return;
         }
@@ -628,7 +628,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
               invalidateModelsConfigCache();
               cmdCtx.ui.notify(`✅ Fix applied to ${getModelsJsonDisplayPath()}.\nBackup saved to: ${backupPath}\nRun /reload or restart Pi.`, "info");
             } catch (error) {
-              cmdCtx.ui.notify(`❌ Write failed: ${error instanceof Error ? error.message : String(error)}. Backup may be at: ${backupPath}`, "error");
+              cmdCtx.ui.notify(`❌ Write failed: ${formatErrorForUser(error)}. Backup may be at: ${backupPath}`, "error");
             }
             return;
           }
@@ -1200,7 +1200,7 @@ async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel
       "info",
     );
   } catch (error) {
-    cmdCtx.ui.notify(`❌ Write failed: ${error instanceof Error ? error.message : String(error)}. No changes were kept.`, "error");
+    cmdCtx.ui.notify(`❌ Write failed: ${formatErrorForUser(error)}. No changes were kept.`, "error");
   }
 }
 
@@ -1313,6 +1313,6 @@ async function runKimiBaseUrlFix(cmdCtx: ExtensionCommandContext, model: PiModel
       "info",
     );
   } catch (error) {
-    cmdCtx.ui.notify(`❌ Write failed: ${error instanceof Error ? error.message : String(error)}. No changes were kept.`, "error");
+    cmdCtx.ui.notify(`❌ Write failed: ${formatErrorForUser(error)}. No changes were kept.`, "error");
   }
 }
