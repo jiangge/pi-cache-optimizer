@@ -21,6 +21,18 @@ export function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+/** Render untrusted model/provider metadata safely in terminal/UI messages. */
+export function safeDisplayText(value: unknown, maxLength = 160): string {
+  if (typeof value !== "string") return "(unknown)";
+  const cleaned = value.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").replace(/\s+/g, " ").trim();
+  if (!cleaned) return "(empty)";
+  return cleaned.length <= maxLength ? cleaned : `${cleaned.slice(0, maxLength - 1)}…`;
+}
+
+export function safeModelDisplayKey(model: Pick<PiModel, "provider" | "id">): string {
+  return `${safeDisplayText(model.provider)}/${safeDisplayText(model.id)}`;
+}
+
 export function getErrorCode(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? String((error as { code?: unknown }).code)

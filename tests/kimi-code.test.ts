@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { describe, test } from "node:test";
 import { createJiti } from "jiti";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { safeDisplayText } from "../src/common.ts";
 import type { PiModel } from "../src/common.ts";
 import { buildFixSuggestion, buildCompatDiagnosis, buildDoctorDiagnosis, describeRouterChannelDiagnostics, isCompatCheckApplicable } from "../src/diagnostics.ts";
 import { describeMissingCacheCompatForModel, describeMissingOpenAICompatibleProxyCompat } from "../src/compat-advice.ts";
@@ -14,6 +15,18 @@ import { isKimiCodeV1BaseUrlChange, kimiCodeV1BaseUrl, parseOfficialKimiCodeBase
 import { buildKimiBaseUrlDoctorLines, diagnoseKimiCodeBaseUrl, planKimiBaseUrlFix } from "../src/kimi-base-url-fix.ts";
 import { composeModelsJsonReceiptRollback, createBaseUrlFixReceipt, parseModelsJsonFixReceipt, validateModelsJsonRollback } from "../src/models-json-fix.ts";
 import { parseJsonc } from "../src/jsonc.ts";
+
+test("safe display text removes terminal control characters and bounds metadata", () => {
+  assert.equal(safeDisplayText("proxy\u001b[31m\nmodel"), "proxy [31m model");
+  assert.equal(safeDisplayText("x".repeat(200)).length, 160);
+});
+
+test("doctor sanitizes untrusted model metadata", () => {
+  const text = buildDoctorDiagnosis(kimi({ provider: "proxy\u001b[2J", id: "m\nodel", name: "Pretty\u0007Name" }));
+  assert.doesNotMatch(text, /\u001b|\u0007/);
+  assert.match(text, /Provider: proxy \[2J/);
+  assert.match(text, /Model:\s+m odel/);
+});
 
 
 /** Pi 1.3.0's own kimi-coding catalog (openai-completions at /coding/v1). */

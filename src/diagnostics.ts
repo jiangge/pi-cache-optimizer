@@ -1,5 +1,5 @@
 import { type CacheProviderAdapter } from "./adapters.ts";
-import { type PiModel, type UnknownRecord, asRecord, isNonEmptyString, lower } from "./common.ts";
+import { type PiModel, type UnknownRecord, asRecord, isNonEmptyString, lower, safeDisplayText, safeModelDisplayKey } from "./common.ts";
 import { type CompatAdvicePlacement, appendCredentialSafeProviderGuidance, appendDeepSeekCompatAdviceLines, appendOpenAIProxyCompatAdviceLines, buildDeepSeekCompatSuggestion, buildSafeOpenAIProxyCompatSuggestion, describeMissingCacheCompatForModel, getModelsJsonDisplayPath, isAdaptiveThinkingCompatApplicable, isDeepSeekWireCompatApplicable } from "./compat-advice.ts";
 import { type FixSuggestion } from "./fix-types.ts";
 import { getCompat, isKnownThirdPartyOpenAIEndpoint, isMistralConversationsApi, isNativeVirtualModel, isOfficialOpenAIBaseUrl, isOpenAICompatibleApi, isOfficialKimiCodeEndpoint, isOpenAICompatibleProxyApi, isPiBuiltInLlamaCppModel, isThirdPartyOpenAIProxyEndpoint, modelKey } from "./model-identity.ts";
@@ -416,10 +416,10 @@ export function getCompatCheckNotApplicableLines(model: PiModel): string[] {
 
 export function buildDoctorDiagnosis(model: PiModel, options: { promptCacheRetention400?: boolean; promptCacheKey400?: boolean; anthropicTtlOrderError?: boolean; sessionAffinity403?: boolean; openAISdkHeader403?: boolean } = {}): string {
   const lines: string[] = [];
-  lines.push(`Provider: ${model.provider}`);
-  lines.push(`Model:    ${model.id}`);
-  if (model.name && model.name !== model.id) lines.push(`Name:     ${model.name}`);
-  lines.push(`API:      ${model.api}`);
+  lines.push(`Provider: ${safeDisplayText(model.provider)}`);
+  lines.push(`Model:    ${safeDisplayText(model.id)}`);
+  if (model.name && model.name !== model.id) lines.push(`Name:     ${safeDisplayText(model.name)}`);
+  lines.push(`API:      ${safeDisplayText(model.api)}`);
   const endpoint = snapshotBaseUrlForDiagnostics(model.baseUrl);
   lines.push(`Base URL: ${endpoint || (isNonEmptyString(model.baseUrl) ? "(unavailable)" : "(default)")}`);
 
@@ -444,7 +444,7 @@ export function buildDoctorDiagnosis(model: PiModel, options: { promptCacheReten
   }
 
   if (missing.length > 0) {
-    const key = modelKey(model);
+    const key = safeModelDisplayKey(model);
     const slashIdx = key.indexOf("/");
     const providerLabel = slashIdx > 0 ? key.slice(0, slashIdx) : key;
     const modelsJsonPath = getModelsJsonDisplayPath();
