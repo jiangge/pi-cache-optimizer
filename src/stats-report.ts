@@ -132,14 +132,16 @@ export function formatRecentTrendSummary(samples: CacheUsageSample[], maxCount: 
   const recent = samples.slice(-maxCount);
   if (recent.length === 0) return `Recent ${maxCount}: no samples yet`;
 
-  const hits = recent.filter((s) => s.hit).length;
+  const measured = recent.filter((s) => s.totalInputTokens > 0);
+  const hits = measured.filter((s) => s.hit).length;
   const totalCached = recent.reduce((sum, s) => sum + s.cachedInputTokens, 0);
   const totalInput = recent.reduce((sum, s) => sum + s.totalInputTokens, 0);
   const missingCount = recent.filter((s) => s.missingUsageFields).length;
 
   const tokenRatio = totalInput > 0 ? formatHitRatio(totalCached, totalInput) : "N/A";
 
-  let result = `Recent ${recent.length}/${maxCount}: ${hits}/${recent.length} hits · ${tokenRatio} tok cached`;
+  const hitText = measured.length ? `${hits}/${measured.length} hits` : "N/A hits";
+  let result = `Recent ${recent.length}/${maxCount}: ${hitText} · ${tokenRatio} tok cached`;
   if (missingCount > 0) {
     result += ` · ${missingCount} missing usage`;
   }

@@ -909,6 +909,26 @@ describe("native virtual model hooks", () => {
       assert.equal(pi.buildSystemPromptSections(options as any).skills, `<skills>\n${options.sections.skills}\n</skills>`);
     });
 
+    test("strips session-overview churn without freezing subsequent prompt sections", async () => {
+      const pi = await loadPi();
+      const { hooks } = setup();
+      const body = "Working directory: volatile\r\n## RECENT COMMITS\r\n## ACTIVE TASKS\r\nkeep task";
+      const embedded = `<session-overview>\n${body}\n</session-overview>`;
+      const file = { path: "/repo/AGENTS.md", content: embedded };
+      const { options, event } = piEvent(pi, {
+        customPrompt: embedded, appendSystemPrompt: embedded, contextFiles: [file],
+        sections: { "session-overview": body, stable: "Working directory: keep literal" },
+      });
+      const result = await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3")));
+      assert.deepEqual(result, {}, "no forced system prompt");
+      options.sections.later = "added after the optimizer";
+      assert.match(event.systemPrompt, /<later>\nadded after the optimizer\n<\/later>/);
+      assert.doesNotMatch(event.systemPrompt, /volatile|RECENT COMMITS/);
+      assert.equal(event.systemPrompt.split("keep task").length - 1, 4);
+      assert.ok(event.systemPrompt.includes("Working directory: keep literal"));
+      assert.equal(file.content, embedded, "the original context file stays unchanged");
+    });
+
     test("a handler that runs later still sees, and can edit, the sections", async () => {
       const pi = await loadPi();
       const { hooks } = setup();

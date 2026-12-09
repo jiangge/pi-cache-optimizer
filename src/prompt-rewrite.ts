@@ -317,17 +317,29 @@ export function stripSessionOverviewChurn(prompt: string): string {
   const inner = prompt.slice(startIdx + startTag.length, endIdx);
   const after = prompt.slice(endIdx);
 
-  let cleaned = inner
-    // Drop the RECENT COMMITS section (from the heading through the
-    // next heading or end of inner). The model sees commit history
-    // via `git log`; carrying it in every system prompt is redundant.
-    .replace(/\n## RECENT COMMITS\n[\s\S]*?(?=\n## |$)/, "")
-    // Drop "Working directory: ..." (Git status tail churn).
-    .replace(/\nWorking directory:[^\n]*/g, "")
-    // Drop "Line count: N / NNNN" (Journal tail churn).
-    .replace(/\nLine count:[^\n]*/g, "");
+  return before + stripOverviewBody(inner) + after;
+}
 
-  return before + cleaned + after;
+function stripOverviewBody(inner: string): string {
+  return inner
+    .replace(/(?:^|\r?\n)## RECENT COMMITS(?=\r?\n|$)(?:\r?\n(?!## )[^\r\n]*)*/, "")
+    .replace(/(?:^|\r?\n)Working directory:[^\r\n]*/g, "")
+    .replace(/(?:^|\r?\n)Line count:[^\r\n]*/g, "");
+}
+
+export function stripSessionOverviewFromOptions(options: BuildSystemPromptOptions): void {
+  if (options.customPrompt) options.customPrompt = stripSessionOverviewChurn(options.customPrompt);
+  if (options.appendSystemPrompt) options.appendSystemPrompt = stripSessionOverviewChurn(options.appendSystemPrompt);
+  if (options.contextFiles) options.contextFiles = options.contextFiles.map((file) => {
+    const content = stripSessionOverviewChurn(file.content);
+    return content === file.content ? file : { ...file, content };
+  });
+  const sections = options.sections;
+  if (!sections) return;
+  for (const [name, body] of Object.entries(sections)) {
+    if (typeof body !== "string") continue;
+    sections[name] = name === "session-overview" ? stripOverviewBody(body) : stripSessionOverviewChurn(body);
+  }
 }
 
 /**

@@ -236,6 +236,8 @@ Pi 0.84.1 还修复了内置 Fireworks 渠道对拒绝 `prompt_cache_retention` 
 
 本扩展通过设置 `PI_CACHE_RETENTION=long` 请求长 prompt 缓存保留，但只在即将使用的模型走 Pi 内置传输时才这样做（即 `KnownApi`：`openai-completions`、`openai-responses`、`azure-openai-responses`、`openai-codex-responses`、`anthropic-messages`、`bedrock-converse-stream`、`google-generative-ai`、`google-vertex`、`mistral-conversations`、`pi-messages`）。使用这些 api 的 `models.json` 自定义 provider 和代理也算内置。其他扩展注册的、使用自有 api id 的 provider（例如 pi-devin 的 `devin-connect`）可能按自己的规则读取 `PI_CACHE_RETENTION`——pi-devin 会拒绝目录中保留期不是 24h 的模型使用 `long`（#34）——因此对这类 provider，该变量会恢复为 Pi 启动时的值（未设置、`short` 或其他值）。同步时机：`session_start`、`model_select`、`before_agent_start`、`turn_start`、`before_provider_headers` 以及 `/cache-optimizer enable|disable`。你自己设置的 `PI_CACHE_RETENTION=long` 永远不会被移除，即使是扩展 provider；此时 `/cache-optimizer doctor` 会提示该 provider 可能拒绝 long。其余情况 doctor 显示 `long retention: not forced for extension provider api <api>`。
 
+如果内置传输的模型只声明 `promptCache.short`，扩展也会保留 Pi 启动时的设置。强制使用 `long` 会让 Pi 查找未声明的缓存寿命，从而跳过预热。
+
 扩展每次强制设置 `long` 时还会设置 `PI_CACHE_OPTIMIZER_FORCED_RETENTION=1`。继承这两个变量的子 Pi 进程会把继承来的 `long` 视为未设置，而不是你自己的设置。如果要在这样的子进程里保留你自己的 `long`，请同时去掉标记：`env -u PI_CACHE_OPTIMIZER_FORCED_RETENTION PI_CACHE_RETENTION=long pi`。
 
 已知限制：
@@ -428,6 +430,8 @@ Pi 0.79+ 已内置 footer `CH` 标记，用于显示最近一次 prompt cache hi
 ```
 
 开头的 `· ` 由本扩展负责，用于把本扩展状态与同一 footer 中其他扩展发布的状态隔开。普通、disabled、router 恢复以及带 warning 的状态都会保留此前缀。紧凑 footer 格式为 `<label> <命中请求数>/<总请求数>·<cached input tokens>/<total input tokens> <token 命中率>`；token 命中率保留一位小数，并去掉多余的 `tok` 后缀。`/cache-optimizer stats` 显示当前 session 的各模型详细统计；`/cache-optimizer stats all` 显示所有本地模型，并包含 `4/5·0.66M/0.84M 78.7%` 这样的紧凑摘要。部分 adapter 还可能追加 `·write <tokens>`，运行时诊断可能追加 `⚠️ compat` 或 `⚠️ integrity`。
+
+成功响应若缺少 usage，或未缓存输入、缓存读取和缓存写入均为零，会保留在近期诊断的缺失用量提示中，不计入新增请求数。有输入用量但缓存读取为零的响应仍计为未命中。历史计数不重算。
 
 支持的 footer label 包括：DS、Claude、OpenAI、Gemini、Kimi、Qwen、GLM、MiniMax、Mimo、Hunyuan、Mistral、Grok、Llama、Nemotron、Cohere、Yi、Doubao、ERNIE、Baichuan、StepFun、Spark、InternLM、Gemma、Phi、Jamba、Solar、Sonar、Nova、Reka、Falcon、DBRX、MPT、StableLM、Aquila、EXAONE、HyperCLOVA、Luminous、Hermes、Granite、Arctic、Pangu、SenseNova、Zhinao、MiniCPM、XVERSE、Orion、OpenChat、Vicuna、Wizard、Zephyr、Dolphin、OpenOrca、Starling、BLOOM、RWKV、Aya。
 

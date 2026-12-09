@@ -147,7 +147,7 @@ export function suggestedPromptCacheLifetimes(model: PiModel): { short: number; 
   return { short: 300 };
 }
 
-function readPromptCacheTier(model: PiModel, tier: "short" | "long"): number | undefined {
+export function readPromptCacheTier(model: PiModel, tier: "short" | "long"): number | undefined {
   const promptCache = asRecord((model as unknown as Record<string, unknown>).promptCache);
   const value = promptCache?.[tier];
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;

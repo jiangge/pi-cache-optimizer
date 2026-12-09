@@ -160,6 +160,23 @@ describe("issue #34: syncCacheRetentionEnvForModel", () => {
     assert.deepEqual(env, {});
   });
 
+  test("a short-only lifetime stays eligible for warming without overriding a user's long", async () => {
+    const { sync } = await loadSync();
+    const selected = { ...anthropic, promptCache: { short: 300 } };
+    const env: Env = {};
+    const baseline = captureCacheRetentionEnv(env);
+    requestLongCacheRetention(env, baseline);
+    sync.syncCacheRetentionEnvForModel(selected as any, undefined, env, baseline);
+    assert.deepEqual(env, {});
+    sync.syncCacheRetentionEnvForModel({ ...selected, promptCache: { short: 300, long: 3600 } } as any, undefined, env, baseline);
+    assert.equal(env[RETENTION], "long");
+    assert.equal(env[MARKER], "1");
+
+    const userEnv: Env = { [RETENTION]: "long" };
+    sync.syncCacheRetentionEnvForModel(selected as any, undefined, userEnv, captureCacheRetentionEnv(userEnv));
+    assert.deepEqual(userEnv, { [RETENTION]: "long" });
+  });
+
   test("native virtual selections keep forcing long (fail-open)", async () => {
     const { sync } = await loadSync();
     const env: Env = {};

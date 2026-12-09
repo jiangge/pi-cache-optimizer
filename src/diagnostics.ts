@@ -560,7 +560,7 @@ export function buildLowHitDiagnosis(
   const missingUsageSamples = samples.filter((s) => s.missingUsageFields).length;
 
   // 4. Recent trend analysis
-  const recent10 = samples.slice(-10);
+  const recent10 = samples.slice(-10).filter((s) => s.totalInputTokens > 0);
   const recent10Hits = recent10.filter((s) => s.hit).length;
   const recent10Total = recent10.length;
 

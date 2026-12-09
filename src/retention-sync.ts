@@ -1,5 +1,6 @@
 import { type PiModel, type MutableEnv, isNonEmptyString } from "./common.ts";
 import { isRuntimeOptimizerEnabled } from "./config.ts";
+import { readPromptCacheTier } from "./cache-warming.ts";
 import { isNativeVirtualModel } from "./model-identity.ts";
 import {
   LONG_CACHE_RETENTION_VALUE,
@@ -22,12 +23,13 @@ import { resolveRouteModel } from "./routing.ts";
  *   sent until a model is selected, which syncs again).
  * - `native-virtual`: Pi picks the physical model per request after every hook
  *   that could see it, so the decision fails open and keeps forcing long.
+ * - `short-only`: forcing long would hide the only declared prompt-cache lifetime.
  * - `built-in-api`: a Pi built-in transport (KnownApi) serves the request.
  * - `extension-api`: an extension provider's own api serves the request; it may
  *   read PI_CACHE_RETENTION with its own rules (pi-devin rejects `long` for
  *   models without a 24h lifetime), so the startup value is restored.
  */
-export type CacheRetentionSyncReason = "disabled" | "no-model" | "native-virtual" | "built-in-api" | "extension-api";
+export type CacheRetentionSyncReason = "disabled" | "no-model" | "native-virtual" | "built-in-api" | "short-only" | "extension-api";
 
 export type CacheRetentionSyncDecision = {
   forceLong: boolean;
@@ -62,9 +64,10 @@ export function decideCacheRetentionForModel(
   if (isNativeVirtualModel(model)) return { forceLong: true, reason: "native-virtual", api: model.api };
   const physical = transportModel(model, ctx);
   const api = typeof physical.api === "string" ? physical.api : undefined;
-  return isPiBuiltInTransportApi(api)
-    ? { forceLong: true, reason: "built-in-api", api }
-    : { forceLong: false, reason: "extension-api", api };
+  if (!isPiBuiltInTransportApi(api)) return { forceLong: false, reason: "extension-api", api };
+  if (readPromptCacheTier(physical, "short") !== undefined && readPromptCacheTier(physical, "long") === undefined)
+    return { forceLong: false, reason: "short-only", api };
+  return { forceLong: true, reason: "built-in-api", api };
 }
 
 /**
@@ -99,6 +102,7 @@ export function describeCacheRetentionSyncForDoctor(
         "select an extension-provider model directly if it rejects long)",
     ];
   }
+  if (decision.reason === "short-only") return ["long retention: not forced; model declares only a short cache lifetime (startup setting preserved)."];
   if (decision.reason !== "extension-api") return [];
   const api = decision.api || "(unknown)";
   if (userRequestedLongCacheRetention(baseline) && env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE) {
