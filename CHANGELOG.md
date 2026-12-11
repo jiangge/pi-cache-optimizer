@@ -5,6 +5,21 @@ last version Pi recorded for this package under "Extension Updates". Pi records 
 it sees this file, so notes start with the update after that.
 Older history is in the [git log](https://github.com/jiangge/pi-cache-optimizer/commits/master).
 
+## [2.10.13] - 2026-12-11
+
+### Fixed
+
+- Cache-hit counts: successful responses that report cache reads but zero input are no longer dropped; only responses with zero input, cache-read and cache-write tokens are treated as missing usage (#35, thanks @hzluoty). Raw-usage fallbacks no longer report fewer prompt tokens than cached tokens.
+- Trellis session-overview churn is stripped in the prompt inputs that carry it instead of by returning a forced system prompt. When a Trellis session overview was present or the skill-list fallback ran, v2.10.12 forced the prompt, which dropped sections that Pi or later extensions add in the same run (Pi's `codemode` and MCP `mcp_servers` sections, the `model` section); these are now kept (#35). An empty `## RECENT COMMITS` block no longer swallows the next heading. Doctor reports an overview left in an input the extension does not edit.
+- Skill compression on structured hosts also compresses verbose skill lists copied into `appendSystemPrompt`, context files and custom sections, without forcing the prompt; doctor names a copy it cannot edit instead of "the compressed list would not be shorter".
+- A model that declares only `promptCache.short` gets Pi cache warming at the short tier when the optimizer's long retention would not reach the provider (#35), including OpenAI-compatible proxies without `supportsLongCacheRetention: true`. Where Pi still sends long retention after the optimizer's own gate (Anthropic, Bedrock, Radius, official OpenAI, endpoints with `supportsLongCacheRetention: true`, Anthropic-format cache control, OpenAI Responses explicit cache mode), long stays forced and doctor explains that warming then needs a documented `promptCache.long`.
+- `/cache-optimizer fix prompt-cache` writes `{"short":300}` when the forced long retention has no effect for the model, instead of refusing, and never adds a `long` lifetime where long retention has no effect (Anthropic with `supportsLongCacheRetention: false`). Doctor warns when `promptCache.long` is declared but long retention has no effect.
+
+### Changed
+
+- Validated against Pi 1.9.1. `google-interactions` (Google AI Ultra) is treated as a Pi built-in transport.
+- On OpenAI Completions, for short-only models no longer forced to long retention, Pi's own `prompt_cache_key` is replaced by the extension's session-hash fallback key (or no key is sent when that fallback is turned off), so the first request after upgrading may miss the provider cache once.
+
 ## [2.10.12] - 2026-12-07
 
 ### Fixed
