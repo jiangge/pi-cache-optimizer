@@ -221,66 +221,148 @@ export function compressSkillsInSystemPrompt(
   return replaceEveryVerbose(prompt, variants);
 }
 
+/** A structured-host skill compression that was kept: `partial` when copies remain in inputs the extension does not edit. */
+export type SectionSkillCompression = { partial: boolean; residual: number };
+
+function countVerbose(text: string, variants: readonly SkillListVariant[]): number {
+  let count = 0;
+  for (const variant of variants) count += text.split(variant.verbose).length - 1;
+  return count;
+}
+
 /**
- * Preferred way to apply skill compression on Pi >= 0.86: set the structured
- * `skills` prompt section instead of returning a whole replacement prompt.
+ * Preferred way to apply skill compression on Pi >= 0.86: edit the structured
+ * prompt inputs instead of returning a whole replacement prompt.
  *
  * Returning `systemPrompt` makes Pi treat it as a forced prompt that replaces the
  * entire leading system message, which silently discards section edits made by
- * handlers that run later and stops Pi from recording/sending only the changed
- * sections. A custom section named `skills` overrides Pi's own and keeps its
- * position and `<skills>` wrapper. Returns true only when Pi's re-rendered prompt
- * really contains the compressed list; otherwise the section is restored and the
- * caller falls back to the string substitution.
+ * handlers that run later (Pi 1.9's `codemode` tool catalog, `mcp_servers`) and
+ * stops Pi from recording/sending only the changed sections. So every verbose
+ * copy is compressed where it lives:
  *
- * A custom base prompt (`customPrompt`) can hold its own copy of the verbose
- * list: pi-subagents passes the parent's rendered prompt there, and an idle
- * parent renders its unedited base options. That copy is compressed in place
- * too; otherwise the re-render still contains the verbose list, the section edit
- * is rolled back, and the string fallback forces the prompt.
+ * - `customPrompt` (pi-subagents passes the parent's rendered prompt there, and an
+ *   idle parent renders its unedited base options), `appendSystemPrompt`, every
+ *   context file (as new shallow-copied entries; the caller's entries are never
+ *   mutated) and every custom string section other than `skills`;
+ * - then Pi's own skills list, through a custom section named `skills`, which
+ *   overrides Pi's and keeps its position and `<skills>` wrapper. It is set only
+ *   when that removes a verbose copy, so no `<skills>` section is added where Pi
+ *   renders none (e.g. no read/bash tool).
+ *
+ * The edit is kept when Pi's re-rendered prompt contains the compressed list and
+ * got shorter. A copy left in an input the extension does not edit (prompt
+ * guidelines, tool snippets, a skill description) makes it a partial success.
+ * Otherwise every input is restored and `undefined` is returned.
  */
+export function compressSkillsViaSectionDetailed(event: {
+  readonly systemPrompt: string;
+  systemPromptOptions: BuildSystemPromptOptions;
+}): SectionSkillCompression | undefined {
+  if (!featureEnabled("skillCompression", NO_SKILL_COMPRESSION_ENV, true)) return undefined;
+  const options = event.systemPromptOptions;
+  const sections = options?.sections;
+  // Pi < 0.86 has no sections; a forced prompt (set by an earlier handler) ignores them.
+  if (!sections || typeof sections !== "object" || options.forceSystemPrompt !== undefined) return undefined;
+  if (!options.skills || options.skills.filter((skill) => !skill.disableModelInvocation).length < SKILL_COMPRESSION_MIN_COUNT) return undefined;
+
+  const variants = skillListVariants(options.skills, skillFileReadTool(options) ?? "read");
+  const shrinking = variants.filter((variant) => variant.compressed.length < variant.verbose.length);
+  if (shrinking.length === 0) return undefined;
+  const initial = event.systemPrompt;
+  if (!containsAnyVerbose(initial, shrinking)) return undefined;
+
+  // Snapshot every input this function may edit, so one rollback restores all of them.
+  const snapshot = {
+    customPrompt: options.customPrompt,
+    appendSystemPrompt: options.appendSystemPrompt,
+    contextFiles: options.contextFiles,
+    sections: { ...sections } as Record<string, unknown>,
+  };
+  const rollback = (): void => {
+    if (options.customPrompt !== snapshot.customPrompt) options.customPrompt = snapshot.customPrompt;
+    if (options.appendSystemPrompt !== snapshot.appendSystemPrompt) options.appendSystemPrompt = snapshot.appendSystemPrompt;
+    if (options.contextFiles !== snapshot.contextFiles) options.contextFiles = snapshot.contextFiles;
+    const current = sections as Record<string, unknown>;
+    for (const name of Object.keys(current)) if (!Object.prototype.hasOwnProperty.call(snapshot.sections, name)) delete current[name];
+    for (const [name, body] of Object.entries(snapshot.sections)) if (current[name] !== body) current[name] = body;
+  };
+
+  let edited = false;
+  if (typeof options.customPrompt === "string") {
+    const next = replaceEveryVerbose(options.customPrompt, shrinking);
+    if (next !== options.customPrompt) { options.customPrompt = next; edited = true; }
+  }
+  if (typeof options.appendSystemPrompt === "string") {
+    const next = replaceEveryVerbose(options.appendSystemPrompt, shrinking);
+    if (next !== options.appendSystemPrompt) { options.appendSystemPrompt = next; edited = true; }
+  }
+  if (Array.isArray(options.contextFiles)) {
+    let filesChanged = false;
+    const files = options.contextFiles.map((file) => {
+      if (typeof file?.content !== "string") return file;
+      const content = replaceEveryVerbose(file.content, shrinking);
+      if (content === file.content) return file;
+      filesChanged = true;
+      return { ...file, content };
+    });
+    if (filesChanged) { options.contextFiles = files; edited = true; }
+  }
+  for (const [name, body] of Object.entries(sections)) {
+    if (name === "skills" || typeof body !== "string") continue;
+    const next = replaceEveryVerbose(body, shrinking);
+    if (next !== body) { sections[name] = next; edited = true; }
+  }
+
+  // What remains may be Pi's own section; compress it under the wording it was rendered with.
+  const afterInputs = event.systemPrompt;
+  const remaining = shrinking.find((variant) => afterInputs.includes(variant.verbose));
+  if (remaining) {
+    const before = countVerbose(afterInputs, shrinking);
+    const hadSkills = Object.prototype.hasOwnProperty.call(sections, "skills");
+    const previous = sections.skills;
+    sections.skills = remaining.compressed;
+    if (countVerbose(event.systemPrompt, shrinking) < before) {
+      edited = true;
+    } else if (hadSkills) {
+      sections.skills = previous;
+    } else {
+      delete sections.skills;
+    }
+  }
+
+  const final = event.systemPrompt;
+  if (edited && final.length < initial.length && shrinking.some((variant) => final.includes(variant.compressed))) {
+    const residual = countVerbose(final, shrinking);
+    return { partial: residual > 0, residual };
+  }
+  rollback();
+  return undefined;
+}
+
+/** Boolean form of compressSkillsViaSectionDetailed (true for full and partial success). */
 export function compressSkillsViaSection(event: {
   readonly systemPrompt: string;
   systemPromptOptions: BuildSystemPromptOptions;
 }): boolean {
-  if (!featureEnabled("skillCompression", NO_SKILL_COMPRESSION_ENV, true)) return false;
-  const options = event.systemPromptOptions;
-  const sections = options?.sections;
-  // Pi < 0.86 has no sections; a forced prompt (set by an earlier handler) ignores them.
-  if (!sections || typeof sections !== "object" || options.forceSystemPrompt !== undefined) return false;
-  if (!options.skills || options.skills.filter((skill) => !skill.disableModelInvocation).length < SKILL_COMPRESSION_MIN_COUNT) return false;
+  return compressSkillsViaSectionDetailed(event) !== undefined;
+}
 
-  const variants = skillListVariants(options.skills, skillFileReadTool(options) ?? "read");
-  const shrinking = variants.filter((variant) => variant.compressed.length < variant.verbose.length);
-  if (shrinking.length === 0 || !containsAnyVerbose(event.systemPrompt, shrinking)) return false;
-  // Success means no verbose copy under ANY wording is left; otherwise the string fallback would still force the prompt.
-  const done = (): boolean => !containsAnyVerbose(event.systemPrompt, shrinking) &&
-    shrinking.some((variant) => event.systemPrompt.includes(variant.compressed));
-
-  const previousCustom = options.customPrompt;
-  if (typeof previousCustom === "string") {
-    const nextCustom = replaceEveryVerbose(previousCustom, shrinking);
-    if (nextCustom !== previousCustom) options.customPrompt = nextCustom;
+/**
+ * Where a verbose skill list sits in an input the extension does not edit (prompt guidelines, tool snippets or
+ * guidelines, a skill description), or undefined.
+ */
+export function locateUneditableSkillList(opts: BuildSystemPromptOptions, variants?: readonly SkillListVariant[]): string | undefined {
+  const lists = variants ?? skillListVariants(opts.skills ?? [], skillFileReadTool(opts) ?? "read");
+  if (lists.length === 0) return undefined;
+  const holds = (text: unknown): boolean => typeof text === "string" && containsAnyVerbose(text, lists);
+  if ((opts.promptGuidelines ?? []).some(holds)) return "promptGuidelines";
+  for (const [name, snippet] of Object.entries(opts.toolSnippets ?? {})) if (holds(snippet)) return `toolSnippets.${name}`;
+  for (const [name, guidelines] of Object.entries(opts.toolGuidelines ?? {})) {
+    if (Array.isArray(guidelines) && guidelines.some(holds)) return `toolGuidelines.${name}`;
   }
-  // Only the custom prompt held lists (Pi renders no skills section of its own, e.g. no read/bash tool): done,
-  // and no `<skills>` section is added where Pi renders none.
-  if (options.customPrompt !== previousCustom && !containsAnyVerbose(event.systemPrompt, shrinking)) {
-    if (done()) return true;
-    options.customPrompt = previousCustom;
-    return false;
-  }
-
-  // What remains is Pi's own section; compress it under the wording it was rendered with.
-  const remaining = shrinking.find((variant) => event.systemPrompt.includes(variant.verbose));
-  const previous = sections.skills;
-  if (remaining) {
-    sections.skills = remaining.compressed;
-    if (done()) return true;
-  }
-  if (previous === undefined) delete sections.skills;
-  else sections.skills = previous;
-  options.customPrompt = previousCustom;
-  return false;
+  const skill = (opts.skills ?? []).find((entry) => holds(entry.description));
+  if (skill) return `the description of skill ${JSON.stringify(skill.name)}`;
+  return undefined;
 }
 
 /**
@@ -351,6 +433,12 @@ export type SkillCompressionOutcome = {
   applied: "section" | "string" | false;
   /** Why compression did not apply, when it did not. */
   reason?: string;
+  /** Section edit kept while verbose copies remain in inputs the extension does not edit. */
+  partial?: boolean;
+  /** How many verbose copies remain (with `partial`). */
+  residual?: number;
+  /** Where a remaining copy sits, when known (with `partial`). */
+  residualIn?: string;
   visibleSkills: number;
   at: number;
 };
@@ -375,16 +463,24 @@ export function explainSkillCompressionSkip(prompt: string, opts: BuildSystemPro
   if (!prompt.includes("<available_skills>")) {
     return "the prompt has no skill list (no read tool selected, or another extension replaced it)";
   }
-  if (!containsAnyVerbose(prompt, skillListVariants(opts.skills ?? [], skillFileReadTool(opts) ?? "read"))) {
+  const variants = skillListVariants(opts.skills ?? [], skillFileReadTool(opts) ?? "read");
+  if (!containsAnyVerbose(prompt, variants)) {
     return "Pi's skill list format was not recognised; Pi may have changed it (please report this)";
   }
+  const uneditable = locateUneditableSkillList(opts, variants);
+  if (uneditable) return `a verbose skill list sits in ${uneditable}, which the extension does not edit`;
   return "the compressed list would not be shorter";
 }
 
 export function describeSkillCompressionOutcome(outcome: SkillCompressionOutcome | undefined = lastSkillCompressionOutcome): string {
   if (!outcome) return "Skill compression: no prompt built yet in this process";
   const skills = `${outcome.visibleSkills} visible skill(s)`;
-  if (outcome.applied === "section") return `Skill compression: applied (structured skills section, ${skills})`;
+  if (outcome.applied === "section") {
+    const partial = outcome.partial
+      ? `, partial: ${outcome.residual ?? 1} copy(ies) left in inputs the extension does not edit${outcome.residualIn ? ` (${outcome.residualIn})` : ""}`
+      : "";
+    return `Skill compression: applied (structured skills section, ${skills})${partial}`;
+  }
   if (outcome.applied === "string") return `Skill compression: applied (prompt text substitution, ${skills})`;
   return `Skill compression: not applied — ${outcome.reason ?? "unknown reason"}`;
 }

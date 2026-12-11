@@ -983,16 +983,131 @@ describe("native virtual model hooks", () => {
       assert.equal(options.sections.skills, undefined);
     });
 
-    test("leaves customPrompt unchanged when the section edit is rolled back", async () => {
+    test("compresses a verbose copy in appendSystemPrompt next to an inherited customPrompt (M1)", async () => {
       const pi = await loadPi();
       const { hooks } = setup();
       const parent = pi.buildSystemPrompt(pi.normalizeBuildSystemPromptOptions({ cwd: "/repo", skills, selectedTools: ["read", "bash"] } as any));
       const { options, event } = piEvent(pi, { customPrompt: parent });
-      // A later-applied verbose copy outside customPrompt and sections keeps the re-render verbose.
+      // A later-applied verbose copy outside customPrompt and sections used to keep the re-render verbose.
       options.appendSystemPrompt = t.formatSkillsForPrompt(skills as any).trim();
-      await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3")));
-      assert.equal(options.customPrompt, parent);
-      assert.equal(options.sections.skills, undefined);
+      const result = await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3")));
+      assert.deepEqual(result, {}, "no forced prompt");
+      assert.ok(!event.systemPrompt.includes("<available_skills>"));
+      assert.equal(event.systemPrompt.split("- alpha: alpha skill description").length - 1, 3, "customPrompt, appendSystemPrompt and Pi's section");
+      assert.deepEqual(t.getLastSkillCompressionOutcome(), { applied: "section", visibleSkills: 5, at: t.getLastSkillCompressionOutcome()!.at });
+    });
+
+    describe("every editable input (PR #35 follow-up, M1)", () => {
+      const verbose = () => t.formatSkillsForPrompt(skills as any).trim();
+      const compressed = () => t.formatSkillsForPromptCompressed(skills as any).trim();
+      const assertCompressedEverywhere = (prompt: string, copies: number) => {
+        assert.equal(prompt.split("<available_skills>").length - 1, 0, "no verbose copy left");
+        assert.equal(prompt.split(compressed()).length - 1, copies, "every copy compressed");
+        const outcome = t.getLastSkillCompressionOutcome();
+        assert.equal(outcome?.applied, "section");
+        assert.equal(outcome?.partial, undefined);
+      };
+
+      test("appendSystemPrompt", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { appendSystemPrompt: `extra\n${verbose()}` });
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
+        assertCompressedEverywhere(event.systemPrompt, 2);
+        assert.ok(options.appendSystemPrompt.startsWith("extra\n"));
+      });
+
+      test("context files: new array and entries, the originals untouched", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { contextFiles: [{ path: "/repo/AGENTS.md", content: verbose() }, { path: "/repo/OTHER.md", content: "other" }] });
+        const originalArray = options.contextFiles;
+        const [first, second] = originalArray;
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
+        assertCompressedEverywhere(event.systemPrompt, 2);
+        assert.notEqual(options.contextFiles, originalArray, "a new array");
+        assert.notEqual(options.contextFiles[0], first, "a new entry for the edited file");
+        assert.equal(options.contextFiles[1], second, "an unchanged entry keeps its identity");
+        assert.equal(first.content, verbose(), "the original entry is not mutated");
+        assert.equal(originalArray[0], first);
+      });
+
+      test("a custom section", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { sections: { foo: `copied:\n${verbose()}` } });
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
+        assertCompressedEverywhere(event.systemPrompt, 2);
+        assert.ok(options.sections.foo.startsWith("copied:\n"));
+      });
+
+      test("customPrompt and appendSystemPrompt together (no own Pi section)", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { customPrompt: `parent\n${verbose()}`, appendSystemPrompt: verbose(), selectedTools: ["edit"] });
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
+        assertCompressedEverywhere(event.systemPrompt, 2);
+        assert.equal(options.sections.skills, undefined, "no skills section is added where Pi renders none");
+      });
+
+      test("a non-string custom section is left alone", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const odd = { toString: () => verbose() };
+        const { options, event } = piEvent(pi, {});
+        (options.sections as Record<string, unknown>).odd = odd;
+        const rw = await jiti.import<typeof import("../src/prompt-rewrite.ts")>(join(process.cwd(), "src", "prompt-rewrite.ts"));
+        // Pi stringifies it when rendering, so its copy remains: Pi's own section is compressed, the odd one is not touched.
+        assert.deepEqual(rw.compressSkillsViaSectionDetailed({ get systemPrompt() { return pi.buildSystemPrompt(options as any); }, systemPromptOptions: options as any }), { partial: true, residual: 1 });
+        assert.equal((options.sections as Record<string, unknown>).odd, odd);
+        void hooks; void event;
+      });
+
+      test("a copy in promptGuidelines: partial success, no forced prompt, doctor names it", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { promptGuidelines: [verbose()] });
+        const before = event.systemPrompt;
+        assert.equal(before.split("<available_skills>").length - 1, 2);
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {}, "no forced prompt");
+        assert.equal(event.systemPrompt.split("<available_skills>").length - 1, 1, "the guideline copy stays");
+        assert.ok(event.systemPrompt.includes(compressed()), "Pi's own section is compressed");
+        assert.deepEqual(options.promptGuidelines, [verbose()], "promptGuidelines are not edited");
+        const outcome = t.getLastSkillCompressionOutcome()!;
+        assert.equal(outcome.applied, "section");
+        assert.equal(outcome.partial, true);
+        assert.equal(outcome.residual, 1);
+        assert.equal(outcome.residualIn, "promptGuidelines");
+        const text = t.describeSkillCompressionOutcome(outcome);
+        assert.match(text, /applied \(structured skills section, 5 visible skill\(s\)\), partial: 1 copy\(ies\) left in inputs the extension does not edit \(promptGuidelines\)/);
+        assert.doesNotMatch(text, /would not be shorter/);
+      });
+
+      test("only a copy in promptGuidelines and no own Pi section: nothing applied, the skip names it", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { promptGuidelines: [verbose()], selectedTools: ["edit"] });
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {}, "no forced prompt");
+        assert.equal(options.sections.skills, undefined, "no section added");
+        const outcome = t.getLastSkillCompressionOutcome()!;
+        assert.equal(outcome.applied, false);
+        assert.equal(outcome.reason, "a verbose skill list sits in promptGuidelines, which the extension does not edit");
+      });
+
+      test("partial guard: everything rolls back when the re-render does not show the compressed list", async () => {
+        const rw = await jiti.import<typeof import("../src/prompt-rewrite.ts")>(join(process.cwd(), "src", "prompt-rewrite.ts"));
+        const file = { path: "/repo/AGENTS.md", content: verbose() };
+        const options: any = { customPrompt: `head\n${verbose()}`, appendSystemPrompt: verbose(), contextFiles: [file], sections: { foo: verbose() }, skills, selectedTools: ["read"] };
+        const snapshot = { customPrompt: options.customPrompt, appendSystemPrompt: options.appendSystemPrompt, contextFiles: options.contextFiles, foo: options.sections.foo };
+        let reads = 0;
+        // Another handler owns the rendering: the first read sees the verbose list, later reads see neither form.
+        const event = { get systemPrompt() { return reads++ === 0 ? `x${verbose()}` : "unrelated"; }, systemPromptOptions: options };
+        assert.equal(rw.compressSkillsViaSectionDetailed(event as any), undefined);
+        assert.deepEqual({ customPrompt: options.customPrompt, appendSystemPrompt: options.appendSystemPrompt, contextFiles: options.contextFiles, foo: options.sections.foo }, snapshot);
+        assert.equal(options.contextFiles, snapshot.contextFiles);
+        assert.equal(file.content, verbose());
+        assert.deepEqual(Object.keys(options.sections), ["foo"]);
+      });
     });
 
     test("compresses every inherited copy byte-safely, deterministically, and keeps the parent's sent prompt as the child's prefix", async () => {

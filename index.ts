@@ -27,7 +27,7 @@ import { decideCacheRetentionForModel, describeCacheRetentionSyncForDoctor, sync
 import { hasExplicitLongRetentionOptIn, promptCacheRetentionGateInputFor } from "./src/long-retention.ts";
 import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
-import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
+import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, compressSkillsViaSectionDetailed, locateUneditableSkillList, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
 import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
 import { PI_CACHE_HINTS_SYMBOL, PI_ROUTING_REGISTRY_SYMBOL, type PiCacheHintsInput, type PiCacheHintsOutput, applyConfiguredTransportToModel, canRewriteNativeVirtualPrompt, describeNativeVirtualRouteNote, ensureRoutingRegistry, findModelInRegistry, findNativeVirtualDispatches, getProtocolGlobal, getProviderPayloadModelId, getRoutingRegistry, hashSessionId, installCacheHintsService, nativeVirtualDispatchFromMessage, nativeVirtualDispatchToModel, parseRouteSnapshot, resolveActiveRouteSnapshot, resolveNativeVirtualRequestModel, resolveNativeVirtualRouteModel, resolveRouteModel, routeSnapshotToPiModel, sessionHashFromContext } from "./src/routing.ts";
 import { CONFIG_RECEIPT_PATH, applyPromptCacheKeyConfigFix, configReceiptBackupPath, parsePromptCacheKeyConfigReceipt, rollbackPromptCacheKeyConfig, writePromptCacheKeyConfigReceipt } from "./src/prompt-cache-key-config.ts";
@@ -1905,7 +1905,9 @@ export default function (pi: ExtensionAPI) {
 
     // Skill compression first, as a section edit when Pi supports it (see
     // compressSkillsViaSection); the string path below is the fallback.
-    const skillsViaSection = codexSkillCompressionBypass ? false : compressSkillsViaSection(event);
+    // On a structured host every editable input is compressed in place; a copy in an input this extension does not
+    // edit is reported as partial. A forced prompt is never returned there (it would drop later sections).
+    const sectionCompression = codexSkillCompressionBypass ? undefined : compressSkillsViaSectionDetailed(event);
 
     const options = event.systemPromptOptions;
     const structured = !!options?.sections && options.forceSystemPrompt === undefined;
@@ -1929,8 +1931,15 @@ export default function (pi: ExtensionAPI) {
     recordSkillCompressionOutcome(
       codexSkillCompressionBypass
         ? { applied: false, reason: "OpenAI Codex uses Pi's native skill index to preserve task trajectory", visibleSkills, at: Date.now() }
-        : skillsViaSection
-        ? { applied: "section", visibleSkills, at: Date.now() }
+        : sectionCompression
+        ? {
+          applied: "section",
+          visibleSkills,
+          at: Date.now(),
+          ...(sectionCompression.partial
+            ? { partial: true, residual: sectionCompression.residual, residualIn: locateUneditableSkillList(event.systemPromptOptions) }
+            : {}),
+        }
         : compressedPrompt !== strippedPrompt
           ? { applied: "string", visibleSkills, at: Date.now() }
           : { applied: false, reason: explainSkillCompressionSkip(strippedPrompt, event.systemPromptOptions), visibleSkills, at: Date.now() },
