@@ -17,13 +17,14 @@ import { ARCHIVE_ABANDONED_ACTIVE_MS, SHARD_ARCHIVE_PATH, isArchivableShard, typ
 import { type CacheProviderId, type CacheStats, LEGACY_STATE_FILE_PATH, acquireStatsMaintenanceLock, isMaintenanceMarkerDue, renameWithRetry, setStatsFsTestHooks, holdsStatsMaintenanceLock, releaseStatsMaintenanceLock, touchStatsMaintenanceLock, type PersistedRoutedModelRef, type PersistedStatsShardV7, SHARD_FILES_DIR, SHARD_GLOBAL_EPOCH_PATH, SHARD_RETENTION_MS, SHARD_STATE_DIR, STATE_FILE_PATH, type ShardAggregate, type UsageSnapshot, addUsageToCacheStats, advanceGlobalStatsEpoch, advanceModelStatsEpoch, aggregateStatsShardsV7, cleanupStatsShardsV7, cloneCacheStats, mapWithConcurrency, currentLocalDay, emptyAllCacheStats, emptyCacheStats, initialEpoch, loadStatsShardAggregateV7, modelEpochPath, parseCacheStats, parsePersistedRoutedModelRef, parsePersistedStatsShardV7, readGlobalStatsEpoch, readModelStatsEpoch, readValidStatsShardsV7, removeLegacyStatsFiles, writeStatsShardV7, type ShardEpochs, readEpochFileResult, readEpochFileWithRetry, createShardAggregatorSync, SHARD_FILE_NAME_PATTERN } from "./src/stats-store.ts";
 import { STATS_FULL_SCAN_INTERVAL_MS, StatsRefreshScheduler, type StatsWatchHandle, createFsShardWatch, TieredShardIndex, getStatsRefreshTestHooks, setStatsRefreshTestHooks } from "./src/stats-refresh.ts";
 import { countingStatsReadFs, setStatsReadFsForTests, statsReadFs } from "./src/stats-fs.ts";
-import { PI_VIRTUAL_MODEL_API, getCompat, isAnthropicMessagesApi, isKimiCodingEmptySignatureModel, isKnownThirdPartyOpenAIEndpoint, isMistralConversationsApi, isNativeVirtualModel, isOfficialOpenAIBaseUrl, isOpenAICompatibleApi, isOpenAICompatibleProxyApi, isOpenAIFamilyAssistantMessage, isOpenAIFamilyModel, isOpenAIFamilyToken, isPiBuiltInLlamaCppModel, isResponsesPromptRewriteBypassApi, isRoutedFallbackModel, isValidModelsConfigForEffectiveCompat, modelKey, readEffectiveCompatConfig } from "./src/model-identity.ts";
+import { PI_VIRTUAL_MODEL_API, getCompat, isAnthropicMessagesApi, isKimiCodingEmptySignatureModel, isKnownThirdPartyOpenAIEndpoint, isMistralConversationsApi, isNativeVirtualModel, isOfficialOpenAIBaseUrl, isOpenAICompatibleApi, isOpenAICompatibleProxyApi, isOpenAIFamilyAssistantMessage, isOpenAIFamilyModel, isOpenAIFamilyToken, isPiBuiltInLlamaCppModel, isResponsesPromptRewriteBypassApi, isRoutedFallbackModel, isValidModelsConfigForEffectiveCompat, modelKey } from "./src/model-identity.ts";
 import { STATS_INCREMENTAL_ENV, STATS_TIMING_ENV, STATS_VERIFY_ENV, isStatsIncrementalEnabled, isStatsVerifyEnabled, statsTimingLogPath } from "./src/config.ts";
 import { CONFIG_FILE_PATH, VIRTUAL_REWRITE_ENV, FOOTER_MODE_ENV, TOOL_ORDER_ENV, featureEnabled, footerStatsMode, isEnabledEnv, isToolOrderEnabled, parseFooterStatsMode, parsePersistedCacheOptimizerConfig, readPersistedCacheOptimizerConfig, resolveFooterStatsMode, runtimeOptimizerEnabled, setPersistedCacheOptimizerConfig, shouldInjectOpenAIPromptCacheKey, writePersistedCacheOptimizerConfig, writePersistedFeature, writePersistedFooterMode } from "./src/config.ts";
 import { HOST_PI_VERSION, readHostCacheWarmingDefault } from "./src/host-pi.ts";
 import { decideZeroPriceWarming, isIdleWarmingDecision, readCacheWarmingSetting } from "./src/cache-warming.ts";
 import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACHE_RETENTION_ENV, STARTUP_CACHE_RETENTION_ENV, PI_CACHE_OPTIMIZER_FORCED_RETENTION_ENV, PI_BUILT_IN_TRANSPORT_APIS, captureCacheRetentionEnv, getOrCaptureCacheRetentionBaseline, decidePromptCacheRetention, isPiBuiltInTransportApi, recordPromptCacheRetentionDecision, requestLongCacheRetention, restoreCacheRetentionEnv, userRequestedLongCacheRetention } from "./src/retention.ts";
 import { decideCacheRetentionForModel, describeCacheRetentionSyncForDoctor, syncCacheRetentionEnvForModel } from "./src/retention-sync.ts";
+import { hasExplicitLongRetentionOptIn, promptCacheRetentionGateInputFor } from "./src/long-retention.ts";
 import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
 import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
@@ -1702,35 +1703,6 @@ export default function (pi: ExtensionAPI) {
   ensureRoutingRegistry();
 
   /**
-   * Check whether a model has an EXPLICIT supportsLongCacheRetention: true
-   * opt-in in models.json. Precedence mirrors Pi's effective model config:
-   * modelOverrides[model.id].compat, then models[].compat, then provider.compat.
-   *
-   * Returns true ONLY when the user explicitly opted in. Returns false for:
-   *   - Explicit false (opt-out)
-   *   - In models.json but field absent (Pi defaults to true — unsafe)
-   *   - Not in models.json at all (API-logged-in providers)
-   *   - File missing/unreadable
-   *
-   * The caller strips prompt_cache_retention when this returns false.
-   */
-  function hasExplicitLongRetentionOptIn(model: PiModel): boolean {
-    // Pi's built-in catalog only ever sets supportsLongCacheRetention: false, so
-    // an explicit true on the runtime model (provider extension or merged
-    // models.json) is as deliberate as one read from models.json directly.
-    // A value resolved from models.json (modelOverrides > model > provider)
-    // still wins, so an explicit false there is never overridden.
-    const configured = resolveExplicitCompatValue(
-      readEffectiveCompatConfig(),
-      model.provider,
-      model.id,
-      "supportsLongCacheRetention",
-    );
-    if (configured !== undefined) return configured.value === true;
-    return asRecord(model.compat)?.supportsLongCacheRetention === true;
-  }
-
-  /**
    * Request treatment that before_provider_request derives from a model's
    * identity. A native virtual request whose dispatched id matches several
    * credentialed providers is resolved only when this key agrees for all of
@@ -2073,12 +2045,12 @@ export default function (pi: ExtensionAPI) {
     // proxies that reject unknown fields with HTTP 400. The gate undoes only that
     // side effect; see decidePromptCacheRetention for the order and reasons.
     if (runtimeOptimizerEnabled && typeof asRecord(requestPayload)?.prompt_cache_retention === "string") {
-      const decision = decidePromptCacheRetention({
+      // The short-only retention decision (src/retention-sync.ts) asks the same question through the same
+      // promptCacheRetentionGateInputFor, so "forced long has an effect" never disagrees with this gate.
+      const decision = decidePromptCacheRetention(promptCacheRetentionGateInputFor(requestModel, {
         providerRejected: !!requestModel && promptCacheRetention400Models.has(modelKey(requestModel)),
-        officialOpenAI: !!requestModel && isOfficialOpenAIBaseUrl(requestModel),
-        explicitOptIn: !!requestModel && hasExplicitLongRetentionOptIn(requestModel),
         userRequestedLong: userRequestedLongCacheRetention(),
-      });
+      }));
       recordPromptCacheRetentionDecision(requestModel ? modelKey(requestModel) : undefined, decision);
       if (!decision.keep) {
         const stripped = withoutPromptCacheRetention(requestPayload);
