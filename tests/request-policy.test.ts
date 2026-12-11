@@ -274,6 +274,68 @@ describe("forced long on short-only models matches what reaches the wire (PR #35
     return out;
   }
 
+  async function freshHook(agentDir: string): Promise<Handler> {
+    const jiti = createJiti(join(process.cwd(), "tests", "request-policy.test.ts"), { interopDefault: false, moduleCache: false });
+    const fresh = await jiti.import<typeof import("../index.ts")>(join(process.cwd(), "index.ts"));
+    fresh.__internals_for_tests.setRuntimeOptimizerEnabled(true);
+    const handlers = new Map<string, Handler>();
+    fresh.default({ on(name: string, handler: Handler) { handlers.set(name, handler); }, registerCommand() {} } as any);
+    void agentDir;
+    return handlers.get("before_provider_request")!;
+  }
+
+  function piAiAtLeast19(): boolean {
+    const require = createRequire(join(process.cwd(), "package.json"));
+    let piAiPackage: string;
+    try { piAiPackage = require.resolve("@earendil-works/pi-ai/package.json"); } catch { piAiPackage = join(process.cwd(), "node_modules", "@earendil-works", "pi-ai", "package.json"); }
+    try {
+      const [major, minor] = (JSON.parse(readFileSync(piAiPackage, "utf8")) as { version: string }).version.split(".").map(Number);
+      return major > 1 || (major === 1 && minor >= 9);
+    } catch { return false; }
+  }
+
+  test("prompt_cache_key on a short-only Completions proxy: forced long (v2.10.12) vs not forced (2.10.13)", async (t) => {
+    if (!piAiAtLeast19()) return t.skip("pins pi-ai 1.9 payloads");
+    const tempAgentDir = await mkdtemp(join(tmpdir(), "pi-cache-key-switch-"));
+    const names = ["PI_CACHE_RETENTION", "PI_CACHE_OPTIMIZER_NO_OPENAI_CACHE_KEY", "PI_CACHE_OPTIMIZER_OPENAI_CACHE_KEY"];
+    const savedEnv = Object.fromEntries(names.map((k) => [k, process.env[k]]));
+    const keyOnWire = async (hook: Handler, m: Record<string, unknown>, retention: "long" | undefined) => {
+      if (retention) process.env.PI_CACHE_RETENTION = retention; else delete process.env.PI_CACHE_RETENTION;
+      const payload = await capturePayload(m);
+      const wire = (hook({ payload }, context(m as unknown as PiModel)) ?? payload) as Record<string, unknown>;
+      return wire.prompt_cache_key;
+    };
+    try {
+      for (const k of names) delete process.env[k];
+      process.env.PI_CODING_AGENT_DIR = tempAgentDir;
+      const proxy = wireModel({ provider: "my-proxy", id: "gpt-x", api: "openai-completions", baseUrl: PROXY });
+      const hook = await freshHook(tempAgentDir);
+      const fallback = derivePromptCacheKey("policy-session");
+      // Forced long: Pi sends its own key (the raw session id); without long the extension's fallback key is injected.
+      assert.equal(await keyOnWire(hook, proxy, "long"), "sess-1");
+      assert.equal(await keyOnWire(hook, proxy, undefined), fallback);
+
+      // promptCacheKeyMode "enabled": Pi's key on both sides, nothing changes.
+      const enabled = { ...proxy, compat: { promptCacheKeyMode: "enabled" } };
+      assert.equal(await keyOnWire(hook, enabled, "long"), "sess-1");
+      assert.equal(await keyOnWire(hook, enabled, undefined), "sess-1");
+
+      // Fallback turned off: the key is dropped, not replaced.
+      process.env.PI_CACHE_OPTIMIZER_NO_OPENAI_CACHE_KEY = "1";
+      assert.equal(await keyOnWire(hook, proxy, undefined), undefined);
+      delete process.env.PI_CACHE_OPTIMIZER_NO_OPENAI_CACHE_KEY;
+
+      // Omit list: no key on either side.
+      await writeFile(join(tempAgentDir, "pi-cache-optimizer-config.json"), JSON.stringify({ version: 2, footerMode: "total", promptCacheKey: { omit: ["my-proxy/gpt-x"] } }));
+      const omitHook = await freshHook(tempAgentDir);
+      assert.equal(await keyOnWire(omitHook, proxy, "long"), undefined);
+      assert.equal(await keyOnWire(omitHook, proxy, undefined), undefined);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      await rm(tempAgentDir, { recursive: true, force: true });
+    }
+  });
+
   test("any long-retention signal on the wire <=> the short-only decision forces long", async (t) => {
     const require = createRequire(join(process.cwd(), "package.json"));
     let version = "0.0.0";
