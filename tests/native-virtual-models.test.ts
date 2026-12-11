@@ -893,6 +893,15 @@ describe("native virtual model hooks", () => {
       return { options, event: { type: "before_agent_start", prompt: "hi", get systemPrompt() { return pi.buildSystemPrompt(options); }, systemPromptOptions: options } };
     };
 
+    /**
+     * Whether the host Pi renders its own skills section in the extension's `formatSkillsForPrompt` wording.
+     * Older hosts (e.g. Pi 1.3) use another wording, so their own section compresses into a different variant;
+     * tests that count the extension's compressed variant only count the copies they inserted there.
+     */
+    const hostWordingMatches = (pi: Awaited<ReturnType<typeof loadPi>>) =>
+      pi.buildSystemPrompt(pi.normalizeBuildSystemPromptOptions({ cwd: "/repo", skills, selectedTools: ["read", "bash"] } as any))
+        .includes(t.formatSkillsForPrompt(skills as any).trim());
+
     test("edits sections.skills, keeps Pi's order and wrapper, and returns no forced prompt", async () => {
       const pi = await loadPi();
       const { hooks } = setup();
@@ -996,8 +1005,10 @@ describe("native virtual model hooks", () => {
         const final = event.systemPrompt;
         assert.match(final, /<codemode>\ntool catalog\n<\/codemode>/);
         assert.match(final, /<mcp_servers>\nserver list\n<\/mcp_servers>/);
-        assert.ok(final.includes(t.formatSkillsForPromptCompressed(skills as any).trim()));
+        // Only Pi's own section carries a list here; on a host with another wording it compresses into that wording's variant.
+        if (hostWordingMatches(pi)) assert.ok(final.includes(t.formatSkillsForPromptCompressed(skills as any).trim()));
         assert.ok(!final.includes("<available_skills>"));
+        assert.match(final, /<skills>[\s\S]*- alpha: alpha skill description[\s\S]*<\/skills>/);
         assert.doesNotMatch(final, /volatile/);
       });
 
@@ -1086,9 +1097,16 @@ describe("native virtual model hooks", () => {
     describe("every editable input (PR #35 follow-up, M1)", () => {
       const verbose = () => t.formatSkillsForPrompt(skills as any).trim();
       const compressed = () => t.formatSkillsForPromptCompressed(skills as any).trim();
-      const assertCompressedEverywhere = (prompt: string, copies: number) => {
+      /**
+       * `copies` counts Pi's own section when it renders one (`ownSection`). On a host whose own wording differs from
+       * `formatSkillsForPrompt` (e.g. Pi 1.3), that section compresses into its own wording's variant, so it is checked
+       * through "no verbose copy left" and "the prompt got shorter" instead of the extension's variant count.
+       */
+      const assertCompressedEverywhere = (pi: Awaited<ReturnType<typeof loadPi>>, before: string, prompt: string, copies: number, ownSection = true) => {
         assert.equal(prompt.split("<available_skills>").length - 1, 0, "no verbose copy left");
-        assert.equal(prompt.split(compressed()).length - 1, copies, "every copy compressed");
+        assert.ok(prompt.length < before.length, "the prompt got shorter");
+        const expected = ownSection && !hostWordingMatches(pi) ? copies - 1 : copies;
+        assert.equal(prompt.split(compressed()).length - 1, expected, "every copy compressed");
         const outcome = t.getLastSkillCompressionOutcome();
         assert.equal(outcome?.applied, "section");
         assert.equal(outcome?.partial, undefined);
@@ -1098,8 +1116,9 @@ describe("native virtual model hooks", () => {
         const pi = await loadPi();
         const { hooks } = setup();
         const { options, event } = piEvent(pi, { appendSystemPrompt: `extra\n${verbose()}` });
+        const before = event.systemPrompt;
         assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
-        assertCompressedEverywhere(event.systemPrompt, 2);
+        assertCompressedEverywhere(pi, before, event.systemPrompt, 2);
         assert.ok(options.appendSystemPrompt.startsWith("extra\n"));
       });
 
@@ -1107,10 +1126,11 @@ describe("native virtual model hooks", () => {
         const pi = await loadPi();
         const { hooks } = setup();
         const { options, event } = piEvent(pi, { contextFiles: [{ path: "/repo/AGENTS.md", content: verbose() }, { path: "/repo/OTHER.md", content: "other" }] });
+        const before = event.systemPrompt;
         const originalArray = options.contextFiles;
         const [first, second] = originalArray;
         assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
-        assertCompressedEverywhere(event.systemPrompt, 2);
+        assertCompressedEverywhere(pi, before, event.systemPrompt, 2);
         assert.notEqual(options.contextFiles, originalArray, "a new array");
         assert.notEqual(options.contextFiles[0], first, "a new entry for the edited file");
         assert.equal(options.contextFiles[1], second, "an unchanged entry keeps its identity");
@@ -1122,8 +1142,9 @@ describe("native virtual model hooks", () => {
         const pi = await loadPi();
         const { hooks } = setup();
         const { options, event } = piEvent(pi, { sections: { foo: `copied:\n${verbose()}` } });
+        const before = event.systemPrompt;
         assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
-        assertCompressedEverywhere(event.systemPrompt, 2);
+        assertCompressedEverywhere(pi, before, event.systemPrompt, 2);
         assert.ok(options.sections.foo.startsWith("copied:\n"));
       });
 
@@ -1131,8 +1152,9 @@ describe("native virtual model hooks", () => {
         const pi = await loadPi();
         const { hooks } = setup();
         const { options, event } = piEvent(pi, { customPrompt: `parent\n${verbose()}`, appendSystemPrompt: verbose(), selectedTools: ["edit"] });
+        const before = event.systemPrompt;
         assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
-        assertCompressedEverywhere(event.systemPrompt, 2);
+        assertCompressedEverywhere(pi, before, event.systemPrompt, 2, false);
         assert.equal(options.sections.skills, undefined, "no skills section is added where Pi renders none");
       });
 
