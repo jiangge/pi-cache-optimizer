@@ -138,11 +138,15 @@ export function readCacheWarmingMode(getSettings: CacheWarmingSettingsReader | u
   return setting === "unsupported" ? setting : setting.mode;
 }
 
-export function suggestedPromptCacheLifetimes(model: PiModel): { short: number; long?: number } {
+export function suggestedPromptCacheLifetimes(model: PiModel, opts: { longTakesEffect?: boolean } = {}): { short: number; long?: number } {
   // Anthropic documents a 5-minute default and an optional 1-hour TTL. For
   // other APIs only the conservative short lifetime is suggested; extended
   // retention differs per provider and deployment.
-  if (model.api === "anthropic-messages") return { short: 300, long: 3600 };
+  // A long lifetime is never suggested where long retention does not reach the
+  // provider (e.g. supportsLongCacheRetention: false): with both tiers declared
+  // the optimizer would force long and Pi would warm on a 1h TTL the provider
+  // does not keep.
+  if (model.api === "anthropic-messages" && opts.longTakesEffect !== false) return { short: 300, long: 3600 };
   // Elsewhere only the short tier has a value the extension can stand behind.
   return { short: 300 };
 }
@@ -220,6 +224,15 @@ export type CacheWarmingDiagnosisInput = {
   /** Whether the extension keeps warming running for zero-price models. */
   zeroPriceWarming?: boolean;
   /**
+   * Where a `long` tier comes from (src/retention-sync.ts describeWarmingTier). Undefined keeps the
+   * pre-2.10.13 output.
+   */
+  longSource?: "user" | "native-virtual" | "optimizer-effective" | "optimizer-no-effect";
+  /** How long retention reaches the provider, or why it does not (describeLongRetentionEffect). */
+  longEffectText?: string;
+  /** Whether long retention reaches the provider for this model; false never suggests a long lifetime. */
+  longTakesEffect?: boolean;
+  /**
    * Append near-miss models.json key hints (issue #30). Default true;
    * `/cache-optimizer doctor` passes false because it lists every typo in its
    * own section.
@@ -237,6 +250,45 @@ function formatSeconds(seconds: number): string {
   if (seconds % 3600 === 0) return `${seconds / 3600}h`;
   if (seconds % 60 === 0) return `${seconds / 60}m`;
   return `${seconds}s`;
+}
+
+const FIX_PROMPT_CACHE_LINE = "  Or run /cache-optimizer fix prompt-cache to add it with a preview, backup and rollback.";
+const DOCUMENTED_LONG_ONLY_LINE = "  Only add a long lifetime your provider documents; use the conservative end of any range.";
+
+/** Doctor lines for a missing `promptCache.long` when the source of the long tier is known. */
+function appendLongTierMissingLines(lines: string[], model: PiModel, input: CacheWarmingDiagnosisInput): void {
+  const where = `Add to this model's entry in models.json (custom models) or under the provider's modelOverrides.${JSON.stringify(model.id)} (built-in models):`;
+  const suggested = suggestedPromptCacheLifetimes(model, { longTakesEffect: input.longTakesEffect });
+  const fullSnippet = (): void => {
+    lines.push(`  ${where}`);
+    lines.push(`  "promptCache": ${JSON.stringify({ short: suggested.short, long: suggested.long })}`);
+    lines.push(FIX_PROMPT_CACHE_LINE);
+  };
+  lines.push("- ⚠️ The model declares no promptCache.long lifetime, so Pi never warms its cache.");
+  if (input.longSource === "optimizer-no-effect") {
+    lines.push(`  Long retention is only the optimizer's default and has no effect for this model (${input.longEffectText ?? "no long-retention signal reaches the provider"}).`);
+    lines.push("  Declaring promptCache.short switches it to short retention, and Pi then warms the cache.");
+    lines.push(`  ${where}`);
+    lines.push(`  "promptCache": ${JSON.stringify({ short: suggested.short })}`);
+    lines.push(FIX_PROMPT_CACHE_LINE);
+    return;
+  }
+  if (input.longSource === "user") {
+    if (suggested.long !== undefined) return fullSnippet();
+    lines.push("  PI_CACHE_RETENTION=long was set before Pi started, so Pi uses the long tier; declaring only promptCache.short does not enable warming.");
+    if (input.longTakesEffect === false) {
+      lines.push(`  Long retention has no effect for this model (${input.longEffectText ?? "no long-retention signal reaches the provider"}); unset PI_CACHE_RETENTION to use short retention with warming.`);
+    } else {
+      lines.push("  Add a promptCache.long lifetime your provider documents next to promptCache.short, or unset PI_CACHE_RETENTION.");
+      lines.push(DOCUMENTED_LONG_ONLY_LINE);
+    }
+    return;
+  }
+  // optimizer-effective or native-virtual: Pi sends long retention, so a short-only entry would not warm.
+  if (suggested.long !== undefined) return fullSnippet();
+  const via = input.longEffectText ?? (input.longSource === "native-virtual" ? "native virtual selections keep long retention forced" : "long retention reaches the provider");
+  lines.push(`  Pi sends long retention here (${via}), so warming needs promptCache.long from your provider's documentation next to promptCache.short.`);
+  lines.push(DOCUMENTED_LONG_ONLY_LINE);
 }
 
 export function buildCacheWarmingDiagnosis(model: PiModel, input: CacheWarmingDiagnosisInput): CacheWarmingDiagnosis {
@@ -261,9 +313,15 @@ export function buildCacheWarmingDiagnosis(model: PiModel, input: CacheWarmingDi
   }
 
   const ttl = readPromptCacheTier(model, input.tier);
-  if (ttl === undefined) {
+  if (ttl === undefined && input.tier === "long" && input.longSource !== undefined) {
     issues.push("prompt_cache_missing");
-    const suggested = suggestedPromptCacheLifetimes(model);
+    appendLongTierMissingLines(lines, model, input);
+    if (input.typoHints !== false) {
+      for (const hint of buildModelsJsonTypoHintLines(model.provider, model.id)) lines.push(`  ${hint}`);
+    }
+  } else if (ttl === undefined) {
+    issues.push("prompt_cache_missing");
+    const suggested = suggestedPromptCacheLifetimes(model, { longTakesEffect: input.longTakesEffect });
     const snippet: Record<string, number> = { short: suggested.short };
     if (suggested.long !== undefined) snippet.long = suggested.long;
     lines.push(`- ⚠️ The model declares no promptCache.${input.tier} lifetime, so Pi never warms its cache.`);
@@ -281,6 +339,10 @@ export function buildCacheWarmingDiagnosis(model: PiModel, input: CacheWarmingDi
     }
   } else {
     lines.push(`- promptCache.${input.tier}: ${formatSeconds(ttl)}`);
+    if (input.tier === "long" && input.longTakesEffect === false) {
+      issues.push("long_lifetime_without_effect");
+      lines.push(`  ⚠️ promptCache.long is declared but long retention has no effect for this model (${input.longEffectText ?? "no long-retention signal reaches the provider"}); Pi warms on the long lifetime while the provider caches for the short one.`);
+    }
   }
 
   if (!hasPricing(model)) {

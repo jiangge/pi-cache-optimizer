@@ -59,6 +59,7 @@ export type LongRetentionVia =
   | "radius-long"
   | "openai-24h-official"
   | "openai-24h-opt-in"
+  | "openai-24h-user"
   | "anthropic-format-ttl-1h"
   | "explicit-cache-mode-ttl-30m";
 
@@ -81,18 +82,21 @@ function detectedCacheControlFormat(model: PiModel): "anthropic" | undefined {
   return model.provider === "openrouter" && typeof model.id === "string" && model.id.startsWith("anthropic/") ? "anthropic" : undefined;
 }
 
-function gatedOpenAI24h(model: PiModel): LongRetentionEffect {
-  const gate = decidePromptCacheRetention(promptCacheRetentionGateInputFor(model, { providerRejected: false, userRequestedLong: false }));
+function gatedOpenAI24h(model: PiModel, userRequestedLong: boolean): LongRetentionEffect {
+  const gate = decidePromptCacheRetention(promptCacheRetentionGateInputFor(model, { providerRejected: false, userRequestedLong }));
   if (!gate.keep) return { effective: false, why: "stripped-by-gate" };
-  return { effective: true, via: gate.reason === "official-openai" ? "openai-24h-official" : "openai-24h-opt-in" };
+  if (gate.reason === "official-openai") return { effective: true, via: "openai-24h-official" };
+  if (gate.reason === "explicit-opt-in") return { effective: true, via: "openai-24h-opt-in" };
+  return { effective: true, via: "openai-24h-user" };
 }
 
 /**
  * Whether a long-retention signal still reaches the provider when the OPTIMIZER forces PI_CACHE_RETENTION=long
  * (pi-ai 1.9.x; pinned by the pi-ai source contract test in tests/issue-34-retention-env.test.ts).
  *
- * - `userRequestedLong` is false on purpose: the question is whether the optimizer's own forcing does anything.
- *   A user-set `long` stays in the env either way.
+ * - `userRequestedLong` defaults to false: the retention decision asks whether the optimizer's own forcing does
+ *   anything (a user-set `long` stays in the env either way). `/cache-optimizer fix prompt-cache` and doctor pass
+ *   true for a user-set `long`, which the gate keeps on any endpoint (`openai-24h-user`).
  * - `providerRejected` is false on purpose: a model that later answers the 400 stays forced (no warming), which is
  *   the pre-PR #35 behaviour and harmless. The same holds for the Anthropic TTL-order fallback.
  *
@@ -105,7 +109,8 @@ function gatedOpenAI24h(model: PiModel): LongRetentionEffect {
  * - Official OpenAI Responses with ChatGPT sign-in (a non-`sk-` key) omits prompt_cache_retention; the key is not
  *   visible to the extension, classified effective.
  */
-export function longRetentionEffect(model: PiModel): LongRetentionEffect {
+export function longRetentionEffect(model: PiModel, opts: { userRequestedLong?: boolean } = {}): LongRetentionEffect {
+  const userRequestedLong = opts.userRequestedLong === true;
   switch (model.api) {
     case "anthropic-messages":
       return piReadCompat(model, "supportsLongCacheRetention") === false
@@ -122,13 +127,13 @@ export function longRetentionEffect(model: PiModel): LongRetentionEffect {
       const format = piReadCompat(model, "cacheControlFormat") ?? detectedCacheControlFormat(model);
       // The 1h cache_control TTL is not gated by this extension; only prompt_cache_retention is.
       if (format === "anthropic") return { effective: true, via: "anthropic-format-ttl-1h" };
-      return gatedOpenAI24h(model);
+      return gatedOpenAI24h(model, userRequestedLong);
     }
     case "openai-responses": {
       if (piReadCompat(model, "supportsLongCacheRetention") === false) return { effective: false, why: "compat-disabled" };
       // Explicit cache mode sends prompt_cache_options.ttl "30m" and no prompt_cache_retention, so the gate never sees it.
       if (piReadCompat(model, "supportsExplicitPromptCacheMode") === true) return { effective: true, via: "explicit-cache-mode-ttl-30m" };
-      return gatedOpenAI24h(model);
+      return gatedOpenAI24h(model, userRequestedLong);
     }
     default:
       return { effective: false, why: "no-long-retention-on-api" };
@@ -141,6 +146,7 @@ const VIA_TEXT: Record<LongRetentionVia, string> = {
   "radius-long": "Radius long retention",
   "openai-24h-official": "official OpenAI prompt_cache_retention 24h",
   "openai-24h-opt-in": "supportsLongCacheRetention: true keeps prompt_cache_retention 24h",
+  "openai-24h-user": "prompt_cache_retention 24h, kept because PI_CACHE_RETENTION=long was set before Pi started",
   "anthropic-format-ttl-1h": "Anthropic-format cache_control ttl 1h",
   "explicit-cache-mode-ttl-30m": "explicit prompt-cache mode ttl 30m",
 };

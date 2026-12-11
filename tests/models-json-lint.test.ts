@@ -459,11 +459,14 @@ describe("issue #30 hints in warnings, doctor and fix", () => {
     });
     await writeFile(path, config);
     const previousRetention = process.env.PI_CACHE_RETENTION;
+    const previousMarker = process.env.PI_CACHE_OPTIMIZER_FORCED_RETENTION;
     try {
       for (const retention of ["long", "short"]) {
-        // long: no documented long lifetime for openai-completions, so the fix
-        // refuses; short: it previews a write. Both must name the typo.
+        // long (the user's own, no forced-retention marker): no documented long
+        // lifetime for openai-completions, so the fix refuses; short: it
+        // previews a write. Both must name the typo.
         process.env.PI_CACHE_RETENTION = retention;
+        delete process.env.PI_CACHE_OPTIMIZER_FORCED_RETENTION;
         const { commands, context, previews, notifications } = setup();
         await commands.get("cache-optimizer")!.handler("fix prompt-cache", context(model("glm-5"), false));
         const shown = retention === "long" ? notifications.at(-1) ?? "" : previews.at(-1) ?? "";
@@ -473,6 +476,8 @@ describe("issue #30 hints in warnings, doctor and fix", () => {
     } finally {
       if (previousRetention === undefined) delete process.env.PI_CACHE_RETENTION;
       else process.env.PI_CACHE_RETENTION = previousRetention;
+      if (previousMarker === undefined) delete process.env.PI_CACHE_OPTIMIZER_FORCED_RETENTION;
+      else process.env.PI_CACHE_OPTIMIZER_FORCED_RETENTION = previousMarker;
     }
   });
 

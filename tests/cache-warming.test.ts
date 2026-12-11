@@ -210,3 +210,90 @@ describe("isPiVersionAtLeast", () => {
     assert.equal(isPiVersionAtLeast("fork", "1.5.1"), undefined);
   });
 });
+
+describe("doctor: missing promptCache.long by where the long tier comes from (PR #35 follow-up, M-1)", () => {
+  const proxy = (overrides: Record<string, unknown> = {}) =>
+    model({ provider: "proxy", id: "gpt-x", name: "gpt-x", api: "openai-completions", baseUrl: "https://proxy.example/v1", reasoning: false, compat: {}, ...overrides });
+  const lines = (m: PiModel, extra: Record<string, unknown>) =>
+    buildCacheWarmingDiagnosis(m, { mode: "streaming", tier: "long", typoHints: false, ...extra }).lines.join("\n");
+
+  test("optimizer-no-effect: suggests {short:300} and the fix", () => {
+    const text = lines(proxy(), { longSource: "optimizer-no-effect", longEffectText: "the optimizer removes prompt_cache_retention for this endpoint", longTakesEffect: false });
+    assert.match(text, /"promptCache": \{"short":300\}/);
+    assert.match(text, /Or run \/cache-optimizer fix prompt-cache/);
+    assert.match(text, /only the optimizer's default and has no effect for this model \(the optimizer removes prompt_cache_retention/);
+    assert.match(text, /switches it to short retention/);
+  });
+
+  test("optimizer-no-effect on Anthropic with supportsLongCacheRetention:false never suggests a long lifetime", () => {
+    const text = lines(model({ compat: { supportsLongCacheRetention: false } }), { longSource: "optimizer-no-effect", longEffectText: "supportsLongCacheRetention: false", longTakesEffect: false });
+    assert.match(text, /"promptCache": \{"short":300\}/);
+    assert.doesNotMatch(text, /3600/);
+  });
+
+  test("optimizer-effective on official OpenAI: no short-only snippet, no fix line, asks for a documented long", () => {
+    const text = lines(proxy({ provider: "openai", baseUrl: "https://api.openai.com/v1" }), { longSource: "optimizer-effective", longEffectText: "official OpenAI prompt_cache_retention 24h", longTakesEffect: true });
+    assert.doesNotMatch(text, /"promptCache": \{"short":300\}/);
+    assert.doesNotMatch(text, /fix prompt-cache/);
+    assert.match(text, /Pi sends long retention here \(official OpenAI prompt_cache_retention 24h\)/);
+    assert.match(text, /promptCache\.long from your provider's documentation/);
+    assert.match(text, /Only add a long lifetime your provider documents/);
+  });
+
+  test("optimizer-effective on Anthropic keeps the full snippet and the fix line", () => {
+    const text = lines(model(), { longSource: "optimizer-effective", longEffectText: "Anthropic cache_control ttl 1h", longTakesEffect: true });
+    assert.match(text, /"promptCache": \{"short":300,"long":3600\}/);
+    assert.match(text, /Or run \/cache-optimizer fix prompt-cache/);
+  });
+
+  test("native-virtual behaves like optimizer-effective", () => {
+    const text = lines(proxy(), { longSource: "native-virtual", longTakesEffect: true });
+    assert.doesNotMatch(text, /"promptCache": \{"short":300\}/);
+    assert.match(text, /native virtual/);
+  });
+
+  test("user-set long: no short-only snippet; a compat-disabled model says unset PI_CACHE_RETENTION", () => {
+    const text = lines(proxy(), { longSource: "user", longEffectText: "prompt_cache_retention 24h, kept because PI_CACHE_RETENTION=long was set before Pi started", longTakesEffect: true });
+    assert.doesNotMatch(text, /"promptCache": \{"short":300\}/);
+    assert.match(text, /PI_CACHE_RETENTION=long was set before Pi started/);
+    assert.match(text, /or unset PI_CACHE_RETENTION/);
+    const disabled = lines(model({ compat: { supportsLongCacheRetention: false } }), { longSource: "user", longEffectText: "supportsLongCacheRetention: false", longTakesEffect: false });
+    assert.doesNotMatch(disabled, /3600|"promptCache"/);
+    assert.match(disabled, /has no effect for this model \(supportsLongCacheRetention: false\); unset PI_CACHE_RETENTION/);
+    const anthropicUser = lines(model(), { longSource: "user", longTakesEffect: true });
+    assert.match(anthropicUser, /"promptCache": \{"short":300,"long":3600\}/);
+  });
+
+  test("both tiers declared while long has no effect: one warning line (L-6)", () => {
+    const result = buildCacheWarmingDiagnosis(proxy({ promptCache: { short: 300, long: 3600 } }),
+      { mode: "streaming", tier: "long", longSource: "optimizer-no-effect", longEffectText: "the optimizer removes prompt_cache_retention for this endpoint", longTakesEffect: false });
+    assert.ok(result.issues.includes("long_lifetime_without_effect"));
+    assert.match(result.lines.join("\n"), /promptCache\.long is declared but long retention has no effect for this model/);
+    const effective = buildCacheWarmingDiagnosis(model({ promptCache: { short: 300, long: 3600 } }), { mode: "streaming", tier: "long", longSource: "optimizer-effective", longTakesEffect: true });
+    assert.doesNotMatch(effective.lines.join("\n"), /no effect/);
+  });
+
+  test("without longSource the output is unchanged from v2.10.12 (snapshot)", () => {
+    const base = proxy();
+    const head = ["", "🔥 Prompt cache warming (Pi cacheWarming):", "- Mode: streaming (Pi default) — global setting, change with /settings → Cache warming or ~/.pi/agent/settings.json"];
+    const where = (id: string) => `  Add to this model's entry in models.json (custom models) or under the provider's modelOverrides."${id}" (built-in models):`;
+    assert.deepEqual(buildCacheWarmingDiagnosis(base, { mode: "streaming", tier: "long", typoHints: false }).lines, [
+      ...head, "- Retention tier in use: long", "- ⚠️ The model declares no promptCache.long lifetime, so Pi never warms its cache.", where("gpt-x"),
+      '  "promptCache": {"short":300}', "  Only add a long lifetime your provider documents; use the conservative end of any range.",
+    ]);
+    assert.deepEqual(buildCacheWarmingDiagnosis(base, { mode: "streaming", tier: "short", typoHints: false }).lines, [
+      ...head, "- Retention tier in use: short", "- ⚠️ The model declares no promptCache.short lifetime, so Pi never warms its cache.", where("gpt-x"),
+      '  "promptCache": {"short":300}', "  Or run /cache-optimizer fix prompt-cache to add it with a preview, backup and rollback.",
+    ]);
+    const claude = model({ id: "claude-x", name: "claude-x", reasoning: false, compat: {} });
+    assert.deepEqual(buildCacheWarmingDiagnosis(claude, { mode: "streaming", tier: "long", typoHints: false }).lines, [
+      ...head, "- Retention tier in use: long", "- ⚠️ The model declares no promptCache.long lifetime, so Pi never warms its cache.", where("claude-x"),
+      '  "promptCache": {"short":300,"long":3600}', "  Or run /cache-optimizer fix prompt-cache to add it with a preview, backup and rollback.",
+    ]);
+  });
+
+  test("suggestedPromptCacheLifetimes never suggests long where long has no effect", () => {
+    assert.deepEqual(suggestedPromptCacheLifetimes(model(), { longTakesEffect: false }), { short: 300 });
+    assert.deepEqual(suggestedPromptCacheLifetimes(model()), { short: 300, long: 3600 });
+  });
+});

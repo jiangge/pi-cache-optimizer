@@ -11,10 +11,14 @@ import { type PromptCacheLifetimes, isValidPromptCacheLifetimes, samePromptCache
  *
  * Only lifetimes this extension can stand behind are written (the same values
  * Pi ships for its built-in Anthropic models): `{ short: 300, long: 3600 }` on
- * the Anthropic Messages API, and `{ short: 300 }` elsewhere. When the
- * retention tier in use has no documented lifetime, the fix refuses instead of
- * guessing. The edit is a single new `promptCache` property; an existing
- * `promptCache` object is never merged or overwritten.
+ * the Anthropic Messages API, and `{ short: 300 }` elsewhere. A `long` lifetime
+ * is never written where long retention has no effect for the model (e.g.
+ * Anthropic with `supportsLongCacheRetention: false`). When the long tier is
+ * only the optimizer's default and has no effect, the caller asks for the
+ * short tier: declaring `short` makes the optimizer restore short retention so
+ * Pi warms at 300s. When the retention tier in use has no documented lifetime,
+ * the fix refuses instead of guessing. The edit is a single new `promptCache`
+ * property; an existing `promptCache` object is never merged or overwritten.
  */
 
 export type { PromptCacheLifetimes };
@@ -38,8 +42,16 @@ export type PromptCacheFixPlan = {
 export function choosePromptCacheLifetimes(
   model: PiModel,
   tier: "short" | "long",
+  opts: { longTakesEffect?: boolean; longEffectText?: string } = {},
 ): { promptCache: PromptCacheLifetimes } | { error: string } {
-  const suggested = suggestedPromptCacheLifetimes(model);
+  const suggested = suggestedPromptCacheLifetimes(model, { longTakesEffect: opts.longTakesEffect });
+  if (tier === "long" && suggested.long === undefined && opts.longTakesEffect === false) {
+    return {
+      error: `PI_CACHE_RETENTION=long has no effect for this model (${opts.longEffectText ?? "no long-retention signal reaches the provider"}), ` +
+        "so a long lifetime would make Pi warm on a TTL the provider does not keep. " +
+        "Unset PI_CACHE_RETENTION to use short retention, then run the fix again.",
+    };
+  }
   if (tier === "long" && suggested.long === undefined) {
     return {
       error: `No documented long-retention lifetime is known for the ${model.api ?? "unknown"} API, so the fix will not guess one. ` +

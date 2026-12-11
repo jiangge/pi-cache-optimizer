@@ -28,7 +28,8 @@ import { type CacheUsageSample } from "./stats-report.ts";
 import { describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
 import { describePromptCacheRetentionDecision, getLastPromptCacheRetentionDecision, LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_ENV } from "./retention.ts";
 import { buildCacheWarmingDiagnosis, type CacheWarmingSetting } from "./cache-warming.ts";
-import { describeCacheRetentionSyncForDoctor, syncCacheRetentionEnvForModel } from "./retention-sync.ts";
+import { type WarmingTierInfo, describeCacheRetentionSyncForDoctor, describeWarmingTier, syncCacheRetentionEnvForModel } from "./retention-sync.ts";
+import { type LongRetentionEffect, describeLongRetentionEffect, longRetentionEffect } from "./long-retention.ts";
 
 /** First Pi version that honours compat.promptCacheKeyMode. */
 const PROMPT_CACHE_KEY_MODE_SINCE = "1.5.1";
@@ -127,6 +128,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         const lowHitLines = buildLowHitDiagnosis(model, adapter, statsState, samples);
         const routeNote = describeNativeVirtualRouteNote(selectedModel, model);
         const warmingSetting = runtime.getCacheWarmingSetting?.();
+        const warmingTier = resolvePromptCacheTier(selectedModel, cmdCtx, model);
         const warmingLines = warmingSetting !== undefined
           ? buildCacheWarmingDiagnosis(model, {
             mode: warmingSetting === "unsupported" ? "unsupported" : warmingSetting.mode,
@@ -135,6 +137,9 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
             tier: process.env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE ? "long" : "short",
             zeroPriceWarming: isZeroPriceWarmingEnabled(),
             typoHints: false,
+            longSource: warmingTier.info.longSource,
+            longEffectText: warmingTier.effectText,
+            longTakesEffect: warmingTier.longTakesEffect,
           }).lines
           : [];
         const kimiBaseUrlLines = buildKimiBaseUrlDoctorLines(model);
@@ -404,7 +409,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         }
 
         if (commandParts[1] === "prompt-cache") {
-          await runPromptCacheFix(cmdCtx, model);
+          await runPromptCacheFix(cmdCtx, model, resolvePromptCacheTier(selectedModel, cmdCtx, model));
           return;
         }
 
@@ -1095,20 +1100,51 @@ function declaredPromptCacheTier(model: PiModel, tier: "short" | "long"): number
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
 }
 
+type PromptCacheTierContext = {
+  info: WarmingTierInfo;
+  /** The tier the fix writes and doctor checks. */
+  tier: "short" | "long";
+  /** True only when the short path applies: long is the optimizer's no-effect default and no long is declared. */
+  switchesToShort: boolean;
+  effect: LongRetentionEffect;
+  /** describeLongRetentionEffect(effect), or undefined for a native virtual selection (physical model unknown). */
+  effectText?: string;
+  longTakesEffect: boolean;
+};
+
+/**
+ * The retention tier `/cache-optimizer fix prompt-cache` writes for, and whether long retention reaches the provider
+ * for `model` (the routed model the fix writes). A forced `long` that is only the optimizer's default and has no
+ * effect is treated as `short` when the model declares no `long`: declaring `short` then makes the optimizer
+ * restore short retention, so Pi warms at that lifetime. A model that already declares `long` keeps the long path.
+ */
+function resolvePromptCacheTier(selected: PiModel | undefined, ctx: ExtensionContext | ExtensionCommandContext, model: PiModel): PromptCacheTierContext {
+  const info = describeWarmingTier(selected, ctx);
+  const switchesToShort = info.longSource === "optimizer-no-effect" && declaredPromptCacheTier(model, "long") === undefined;
+  // A user-set long keeps prompt_cache_retention on every endpoint, so judge it with the user's request.
+  const effect = longRetentionEffect(model, { userRequestedLong: info.longSource === "user" });
+  // A native virtual selection always keeps long forced and its physical model is chosen after the hooks, so its
+  // own api says nothing about whether long reaches the provider: keep the pre-2.10.13 suggestions there.
+  if (info.longSource === "native-virtual") {
+    return { info, tier: info.tier, switchesToShort: false, effect, longTakesEffect: true };
+  }
+  return { info, tier: switchesToShort ? "short" : info.tier, switchesToShort, effect, effectText: describeLongRetentionEffect(effect), longTakesEffect: effect.effective };
+}
+
 /**
  * `/cache-optimizer fix prompt-cache`: add Pi's model-level promptCache
  * lifetimes so native cache warming can run. Same safety model as the compat
  * fix: preview + confirmation, timestamped backup, guarded atomic write,
  * post-write check, and a receipt that /cache-optimizer rollback understands.
  */
-async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel): Promise<void> {
-  const tier: "short" | "long" = process.env[PI_CACHE_RETENTION_ENV] === LONG_CACHE_RETENTION_VALUE ? "long" : "short";
+async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel, tierContext: PromptCacheTierContext): Promise<void> {
+  const { tier, switchesToShort, effectText, longTakesEffect } = tierContext;
   const declared = declaredPromptCacheTier(model, tier);
   if (declared !== undefined) {
     cmdCtx.ui.notify(`✅ ${modelKey(model)} already declares promptCache.${tier} (${declared}s). Nothing to fix.`, "info");
     return;
   }
-  const choice = choosePromptCacheLifetimes(model, tier);
+  const choice = choosePromptCacheLifetimes(model, tier, { longTakesEffect, longEffectText: effectText });
   const typoNoteLines = buildFixTypoNoteLines(model.provider, model.id);
   if ("error" in choice) {
     cmdCtx.ui.notify([`ℹ️ ${choice.error} No changes were made.`, ...typoNoteLines].join("\n"), "warning");
@@ -1151,7 +1187,10 @@ async function runPromptCacheFix(cmdCtx: ExtensionCommandContext, model: PiModel
     plan.targetExistedBefore ? "" : "A new modelOverrides entry will be created for this model.",
     "",
     "Why: Pi only warms a prompt cache when the model declares its lifetime for the retention tier in use",
-    `(${tier} here). ${model.api === "anthropic-messages" ? "300s/3600s are Anthropic's documented 5m and 1h lifetimes, the values Pi ships for its own Claude models." : "300s is the conservative short lifetime."}`,
+    `(${tier} here). ${choice.promptCache.long !== undefined ? "300s/3600s are Anthropic's documented 5m and 1h lifetimes, the values Pi ships for its own Claude models." : "300s is the conservative short lifetime."}`,
+    switchesToShort
+      ? `Long retention is only the optimizer's default and has no effect for this model (${effectText}); with promptCache.short declared the optimizer switches to short retention and Pi warms the cache.`
+      : "",
     "",
     `A timestamped backup will be written to: ${backupPath}`,
     "Comments and unrelated fields are preserved. Undo with /cache-optimizer rollback.",
