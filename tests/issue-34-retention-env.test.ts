@@ -2,7 +2,7 @@
 // Extension providers (pi-devin's "devin-connect" api) read the variable with
 // their own rules and pi-devin rejects `long` for models without a 24h lifetime.
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -230,9 +230,9 @@ describe("issue #34: syncCacheRetentionEnvForModel", () => {
     assert.deepEqual(env, {});
   });
 
-  test("a short-only lifetime stays eligible for warming without overriding a user's long", async () => {
+  test("a short-only lifetime stays eligible for warming on a proxy without overriding a user's long", async () => {
     const { sync } = await loadSync();
-    const selected = { ...anthropic, promptCache: { short: 300 } };
+    const selected = { ...model("proxy", "gpt-x", "openai-completions", "https://proxy.example/v1"), promptCache: { short: 300 } };
     const env: Env = {};
     const baseline = captureCacheRetentionEnv(env);
     requestLongCacheRetention(env, baseline);
@@ -293,6 +293,172 @@ describe("issue #34: syncCacheRetentionEnvForModel", () => {
       if (original === undefined) delete (globalThis as any)[symbol];
       else (globalThis as any)[symbol] = original;
     }
+  });
+});
+
+describe("short-only models: long stays forced only where it reaches the provider (PR #35 follow-up, H1)", () => {
+  const PROXY = "https://proxy.example/v1";
+  const shortOnly = (m: Record<string, unknown>) => ({ ...m, promptCache: { short: 300 } });
+
+  async function withAgentDir<T>(modelsJson: unknown, run: (mods: {
+    sync: typeof import("../src/retention-sync.ts");
+    lr: typeof import("../src/long-retention.ts");
+    retention: typeof import("../src/retention.ts");
+  }) => Promise<T> | T): Promise<T> {
+    const dir = await mkdtemp(join(tmpdir(), "pi-cache-h1-"));
+    const saved = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = dir;
+    try {
+      if (modelsJson !== undefined) await writeFile(join(dir, "models.json"), JSON.stringify(modelsJson));
+      // MODELS_JSON_PATH is resolved at module load, so load fresh copies against this agent dir.
+      const jiti = createJiti(join(process.cwd(), "tests", "issue-34-retention-env.test.ts"), { interopDefault: false, moduleCache: false });
+      const sync = await jiti.import<typeof import("../src/retention-sync.ts")>(join(process.cwd(), "src", "retention-sync.ts"));
+      const lr = await jiti.import<typeof import("../src/long-retention.ts")>(join(process.cwd(), "src", "long-retention.ts"));
+      const retention = await jiti.import<typeof import("../src/retention.ts")>(join(process.cwd(), "src", "retention.ts"));
+      return await run({ sync, lr, retention });
+    } finally {
+      if (saved === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = saved;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  function syncFrom(sync: typeof import("../src/retention-sync.ts"), selected: unknown) {
+    const env: Env = {};
+    const baseline = captureCacheRetentionEnv(env);
+    requestLongCacheRetention(env, baseline); // module-load state
+    const decision = sync.syncCacheRetentionEnvForModel(selected as any, undefined, env, baseline, true);
+    return { decision, env };
+  }
+
+  const FORCED: Array<[string, Record<string, unknown>, string]> = [
+    ["(i) anthropic-messages, default compat", model("anthropic", "claude-sonnet-4-5", "anthropic-messages", "https://api.anthropic.com"), "anthropic-ttl-1h"],
+    ["(iii) bedrock with supportsLongCacheRetention:false", { ...model("amazon-bedrock", "us.anthropic.claude-sonnet-4-5-20250929-v1:0", "bedrock-converse-stream"), compat: { supportsLongCacheRetention: false } }, "bedrock-ttl-1h"],
+    ["(iii) pi-messages with supportsLongCacheRetention:false", { ...model("radius", "r1", "pi-messages"), compat: { supportsLongCacheRetention: false } }, "radius-long"],
+    ["(iv-b) completions proxy + supportsLongCacheRetention:true", { ...model("proxy", "gpt-x", "openai-completions", PROXY), compat: { supportsLongCacheRetention: true } }, "openai-24h-opt-in"],
+    ["(iv-c) completions official OpenAI", model("openai", "gpt-4o", "openai-completions", "https://api.openai.com/v1"), "openai-24h-official"],
+    ["(v) responses proxy + supportsExplicitPromptCacheMode:true", { ...model("proxy", "gpt-x", "openai-responses", PROXY), compat: { supportsExplicitPromptCacheMode: true } }, "explicit-cache-mode-ttl-30m"],
+    ["(v) responses official OpenAI", model("openai", "gpt-5", "openai-responses", "https://api.openai.com/v1"), "openai-24h-official"],
+    ["(vi) completions openrouter anthropic/*", model("openrouter", "anthropic/claude-sonnet-4", "openai-completions", "https://openrouter.ai/api/v1"), "anthropic-format-ttl-1h"],
+    ["(vi) completions proxy + cacheControlFormat:anthropic", { ...model("proxy", "c", "openai-completions", PROXY), compat: { cacheControlFormat: "anthropic" } }, "anthropic-format-ttl-1h"],
+  ];
+  for (const [label, base, via] of FORCED) {
+    test(`forced: ${label}`, async () => {
+      await withAgentDir(undefined, ({ sync }) => {
+        const { decision, env } = syncFrom(sync, shortOnly(base));
+        assert.equal(decision.forceLong, true);
+        assert.equal(decision.reason, "short-only-long-effective");
+        assert.deepEqual(decision.longEffect, { effective: true, via });
+        assert.equal(env[RETENTION], "long");
+        assert.equal(env[MARKER], "1");
+      });
+    });
+  }
+
+  const NOT_FORCED: Array<[string, Record<string, unknown>]> = [
+    ["(ii) anthropic-messages with supportsLongCacheRetention:false", { ...model("fireworks", "accounts/fireworks/models/claude", "anthropic-messages"), compat: { supportsLongCacheRetention: false } }],
+    ["(iv-a) completions proxy, default compat", model("proxy", "gpt-x", "openai-completions", PROXY)],
+    ["(v) responses proxy, default compat", model("proxy", "gpt-x", "openai-responses", PROXY)],
+    ["completions openrouter by baseUrl only (provider is not openrouter)", model("my-or", "anthropic/claude", "openai-completions", "https://openrouter.ai/api/v1")],
+    ["(vii) google-generative-ai", model("google", "gemini-2.5-pro", "google-generative-ai")],
+    ["(vii) mistral-conversations", model("mistral", "mistral-large", "mistral-conversations")],
+    ["(vii) google-interactions", model("google-ai-ultra", "gemini-4-neon", "google-interactions")],
+    ["(vii) azure-openai-responses", model("azure", "gpt-5", "azure-openai-responses")],
+  ];
+  for (const [label, base] of NOT_FORCED) {
+    test(`not forced: ${label}`, async () => {
+      await withAgentDir(undefined, ({ sync }) => {
+        const { decision, env } = syncFrom(sync, shortOnly(base));
+        assert.deepEqual(decision, { forceLong: false, reason: "short-only", api: base.api });
+        assert.deepEqual(env, {});
+      });
+    });
+  }
+
+  test("(iv-d) a models.json false beats a runtime true: not forced", async () => {
+    const config = { providers: { "mj-proxy": { models: [{ id: "gpt-mj", compat: { supportsLongCacheRetention: false } }] } } };
+    await withAgentDir(config, ({ sync }) => {
+      const selected = shortOnly({ ...model("mj-proxy", "gpt-mj", "openai-completions", PROXY), compat: { supportsLongCacheRetention: true } });
+      const { decision, env } = syncFrom(sync, selected);
+      assert.equal(decision.reason, "short-only");
+      assert.deepEqual(env, {});
+    });
+  });
+
+  test("(viii) a user's own long is never removed for a short-only model", async () => {
+    await withAgentDir(undefined, ({ sync }) => {
+      const selected = shortOnly(model("proxy", "gpt-x", "openai-completions", PROXY));
+      const env: Env = { [RETENTION]: "long" };
+      sync.syncCacheRetentionEnvForModel(selected as any, undefined, env, captureCacheRetentionEnv(env), true);
+      assert.deepEqual(env, { [RETENTION]: "long" });
+    });
+  });
+
+  test("models without promptCache and models declaring both tiers are forced as before", async () => {
+    await withAgentDir(undefined, ({ sync }) => {
+      const proxy = model("proxy", "gpt-x", "openai-completions", PROXY);
+      assert.deepEqual(syncFrom(sync, proxy).decision, { forceLong: true, reason: "built-in-api", api: "openai-completions" });
+      assert.deepEqual(syncFrom(sync, { ...proxy, promptCache: { short: 300, long: 3600 } }).decision, { forceLong: true, reason: "built-in-api", api: "openai-completions" });
+    });
+  });
+
+  test("shared gate: for the 24h path, gate keep <=> longRetentionEffect is openai-24h-*", async () => {
+    const config = { providers: { "mj-proxy": { models: [{ id: "gpt-mj", compat: { supportsLongCacheRetention: false } }] } } };
+    await withAgentDir(config, ({ lr, retention }) => {
+      const cases = [
+        model("proxy", "gpt-x", "openai-completions", PROXY),
+        { ...model("proxy", "gpt-x", "openai-completions", PROXY), compat: { supportsLongCacheRetention: true } },
+        model("openai", "gpt-4o", "openai-completions", "https://api.openai.com/v1"),
+        { ...model("mj-proxy", "gpt-mj", "openai-completions", PROXY), compat: { supportsLongCacheRetention: true } },
+        model("proxy", "gpt-x", "openai-responses", PROXY),
+        { ...model("proxy", "gpt-x", "openai-responses", PROXY), compat: { supportsLongCacheRetention: true } },
+        model("openai", "gpt-5", "openai-responses", "https://api.openai.com/v1"),
+      ];
+      for (const m of cases) {
+        const gate = retention.decidePromptCacheRetention(lr.promptCacheRetentionGateInputFor(m as any, { providerRejected: false, userRequestedLong: false }));
+        const effect = lr.longRetentionEffect(m as any);
+        const via24h = effect.effective && (effect.via === "openai-24h-official" || effect.via === "openai-24h-opt-in");
+        assert.equal(gate.keep, via24h, JSON.stringify({ m: [m.provider, m.api, m.compat], gate, effect }));
+      }
+    });
+  });
+
+  test("promptCacheRetentionGateInputFor without a model", async () => {
+    await withAgentDir(undefined, ({ lr }) => {
+      assert.deepEqual(lr.promptCacheRetentionGateInputFor(undefined, { providerRejected: true, userRequestedLong: true }),
+        { providerRejected: false, officialOpenAI: false, explicitOptIn: false, userRequestedLong: true });
+    });
+  });
+
+  test("doctor explains forced long for a short-only model; the compat opt-out only where Pi reads it", async () => {
+    await withAgentDir(undefined, ({ sync }) => {
+      const env: Env = {};
+      const anthropicLines = sync.describeCacheRetentionSyncForDoctor(shortOnly(anthropic) as any, undefined, env, captureCacheRetentionEnv(env));
+      assert.equal(anthropicLines.length, 1);
+      assert.match(anthropicLines[0], /long retention: forced \(Anthropic cache_control ttl 1h\); the model declares only promptCache\.short/);
+      assert.match(anthropicLines[0], /add the long lifetime your provider documents/);
+      assert.match(anthropicLines[0], /set supportsLongCacheRetention: false to keep short retention with warming/);
+      const bedrock = shortOnly(model("amazon-bedrock", "us.anthropic.claude", "bedrock-converse-stream"));
+      const bedrockLines = sync.describeCacheRetentionSyncForDoctor(bedrock as any, undefined, env, captureCacheRetentionEnv(env));
+      assert.match(bedrockLines[0], /forced \(Bedrock cachePoint ttl 1h\)/);
+      assert.doesNotMatch(bedrockLines[0], /supportsLongCacheRetention/);
+      const proxyLines = sync.describeCacheRetentionSyncForDoctor(shortOnly(model("proxy", "gpt-x", "openai-completions", PROXY)) as any, undefined, env, captureCacheRetentionEnv(env));
+      assert.deepEqual(proxyLines, ["long retention: not forced; model declares only a short cache lifetime (startup setting preserved)."]);
+    });
+  });
+
+  test("describeWarmingTier names where the long tier comes from", async () => {
+    await withAgentDir(undefined, ({ sync }) => {
+      const proxy = model("proxy", "gpt-x", "openai-completions", PROXY);
+      assert.deepEqual(sync.describeWarmingTier(proxy as any, undefined, {}), { tier: "short" });
+      assert.deepEqual(sync.describeWarmingTier(proxy as any, undefined, { [RETENTION]: "long" }), { tier: "long", longSource: "user" });
+      const forced = { [RETENTION]: "long", [MARKER]: "1" };
+      assert.deepEqual(sync.describeWarmingTier(proxy as any, undefined, forced),
+        { tier: "long", longSource: "optimizer-no-effect", longEffect: { effective: false, why: "stripped-by-gate" } });
+      assert.deepEqual(sync.describeWarmingTier(anthropic as any, undefined, forced),
+        { tier: "long", longSource: "optimizer-effective", longEffect: { effective: true, via: "anthropic-ttl-1h" } });
+      assert.deepEqual(sync.describeWarmingTier(virtual as any, undefined, forced), { tier: "long", longSource: "native-virtual" });
+    });
   });
 });
 

@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { afterEach, describe, test } from "node:test";
 import { createJiti } from "jiti";
@@ -219,6 +221,98 @@ describe("stats shard reads", () => {
     } finally {
       clearStatsShardReadCache();
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("forced long on short-only models matches what reaches the wire (PR #35 follow-up, H1 end to end)", () => {
+  // For each model, build pi-ai's real payload under PI_CACHE_RETENTION=long (onPayload capture), pass it through
+  // the extension's real before_provider_request hook, and compare "any long-retention signal on the wire" with the
+  // short-only retention decision. Benign mismatches documented in src/long-retention.ts are not listed here.
+  const PROXY = "https://proxy.example/v1";
+  const wireModel = (overrides: Record<string, unknown>) => ({
+    name: String(overrides.id), reasoning: false, input: ["text"], cost: { input: 1, output: 1, cacheRead: 0.1, cacheWrite: 1 },
+    contextWindow: 128_000, maxTokens: 8192, compat: {}, promptCache: { short: 300 }, ...overrides,
+  });
+  const CASES: Array<[string, Record<string, unknown>]> = [
+    ["completions proxy, default compat", wireModel({ provider: "my-proxy", id: "gpt-x", api: "openai-completions", baseUrl: PROXY })],
+    ["completions proxy, supportsLongCacheRetention:true", wireModel({ provider: "my-proxy", id: "gpt-x", api: "openai-completions", baseUrl: PROXY, compat: { supportsLongCacheRetention: true } })],
+    ["completions official OpenAI", wireModel({ provider: "openai", id: "gpt-4o", api: "openai-completions", baseUrl: "https://api.openai.com/v1" })],
+    ["completions, models.json false + runtime true", wireModel({ provider: "mj-proxy", id: "gpt-mj", api: "openai-completions", baseUrl: PROXY, compat: { supportsLongCacheRetention: true } })],
+    ["completions openrouter anthropic/*", wireModel({ provider: "openrouter", id: "anthropic/claude-sonnet-4", api: "openai-completions", baseUrl: "https://openrouter.ai/api/v1" })],
+    ["completions proxy, cacheControlFormat:anthropic", wireModel({ provider: "my-proxy", id: "c", api: "openai-completions", baseUrl: PROXY, compat: { cacheControlFormat: "anthropic" } })],
+    ["completions openrouter by baseUrl only", wireModel({ provider: "my-or", id: "anthropic/claude", api: "openai-completions", baseUrl: "https://openrouter.ai/api/v1" })],
+    ["responses proxy, default compat", wireModel({ provider: "my-proxy", id: "gpt-x", api: "openai-responses", baseUrl: PROXY })],
+    ["responses proxy, explicit cache mode", wireModel({ provider: "my-proxy", id: "gpt-x", api: "openai-responses", baseUrl: PROXY, compat: { supportsExplicitPromptCacheMode: true } })],
+    ["responses official OpenAI (sk- key)", wireModel({ provider: "openai", id: "gpt-5", api: "openai-responses", baseUrl: "https://api.openai.com/v1" })],
+    ["anthropic-messages, default compat", wireModel({ provider: "anthropic", id: "claude-sonnet-4-5", api: "anthropic-messages", baseUrl: "https://api.anthropic.com" })],
+    ["anthropic-messages, supportsLongCacheRetention:false", wireModel({ provider: "anthropic", id: "claude-sonnet-4-5", api: "anthropic-messages", baseUrl: "https://api.anthropic.com", compat: { supportsLongCacheRetention: false } })],
+    ["bedrock Claude, supportsLongCacheRetention:false", wireModel({ provider: "amazon-bedrock", id: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", api: "bedrock-converse-stream", baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com", compat: { supportsLongCacheRetention: false } })],
+    ["pi-messages, supportsLongCacheRetention:false", wireModel({ provider: "radius", id: "r1", api: "pi-messages", baseUrl: "https://radius.example", compat: { supportsLongCacheRetention: false } })],
+    ["mistral-conversations", wireModel({ provider: "mistral", id: "mistral-large", api: "mistral-conversations", baseUrl: "https://api.mistral.ai" })],
+    ["google-interactions", wireModel({ provider: "google-ai-ultra", id: "gemini-4-neon", api: "google-interactions", baseUrl: "https://generativelanguage.googleapis.com" })],
+  ];
+
+  async function capturePayload(m: Record<string, unknown>): Promise<unknown> {
+    const mod = await import(`@earendil-works/pi-ai/api/${String(m.api)}`) as { stream: (...args: unknown[]) => AsyncIterable<unknown> };
+    let payload: unknown;
+    const stream = mod.stream(m, { systemPrompt: "sys", messages: [{ role: "user", content: "hi", timestamp: 1 }], tools: [] },
+      // google-interactions needs an Authorization header before it builds the payload.
+      { apiKey: "sk-test", headers: m.api === "google-interactions" ? { Authorization: "Bearer test" } : undefined, sessionId: "sess-1", signal: new AbortController().signal, onPayload: (p: unknown) => { payload = p; throw new Error("stop"); } });
+    try { for await (const _ of stream) { /* drain until onPayload stops it */ } } catch { /* expected */ }
+    return payload;
+  }
+
+  function longSignals(payload: unknown): string[] {
+    const record = payload as Record<string, unknown>;
+    const text = JSON.stringify(payload);
+    const out: string[] = [];
+    if (typeof record.prompt_cache_retention === "string") out.push(`prompt_cache_retention=${record.prompt_cache_retention}`);
+    if (/"ttl":"30m"/.test(text)) out.push("ttl 30m");
+    if (/"ttl":"1h"/.test(text)) out.push("ttl 1h");
+    if ((record.options as Record<string, unknown> | undefined)?.cacheRetention === "long") out.push("radius long");
+    return out;
+  }
+
+  test("any long-retention signal on the wire <=> the short-only decision forces long", async (t) => {
+    const require = createRequire(join(process.cwd(), "package.json"));
+    let version = "0.0.0";
+    let piAiPackage: string;
+    try { piAiPackage = require.resolve("@earendil-works/pi-ai/package.json"); } catch { piAiPackage = join(process.cwd(), "node_modules", "@earendil-works", "pi-ai", "package.json"); }
+    try { version = (JSON.parse(readFileSync(piAiPackage, "utf8")) as { version: string }).version; } catch { /* not installed */ }
+    const [major, minor] = version.split(".").map(Number);
+    if (!(major > 1 || (major === 1 && minor >= 9))) return t.skip(`pi-ai ${version} predates the 1.9 behaviour this table pins`);
+
+    const tempAgentDir = await mkdtemp(join(tmpdir(), "pi-cache-h1-e2e-"));
+    const savedEnv = Object.fromEntries(["PI_CACHE_RETENTION", "AWS_REGION", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"].map((k) => [k, process.env[k]]));
+    try {
+      process.env.PI_CODING_AGENT_DIR = tempAgentDir;
+      await writeFile(join(tempAgentDir, "models.json"), JSON.stringify({
+        providers: { "mj-proxy": { compat: {}, models: [{ id: "gpt-mj", compat: { supportsLongCacheRetention: false } }] } },
+      }));
+      Object.assign(process.env, { AWS_REGION: "us-east-1", AWS_ACCESS_KEY_ID: "x", AWS_SECRET_ACCESS_KEY: "y" });
+      const jiti = createJiti(join(process.cwd(), "tests", "request-policy.test.ts"), { interopDefault: false, moduleCache: false });
+      const fresh = await jiti.import<typeof import("../index.ts")>(join(process.cwd(), "index.ts"));
+      const sync = await jiti.import<typeof import("../src/retention-sync.ts")>(join(process.cwd(), "src", "retention-sync.ts"));
+      fresh.__internals_for_tests.setRuntimeOptimizerEnabled(true);
+      const handlers = new Map<string, Handler>();
+      fresh.default({ on(name: string, handler: Handler) { handlers.set(name, handler); }, registerCommand() {} } as any);
+      const hook = handlers.get("before_provider_request")!;
+      const rows: string[] = [];
+      for (const [label, m] of CASES) {
+        // The optimizer's own long: forced, with no user-set baseline.
+        process.env.PI_CACHE_RETENTION = "long";
+        const payload = await capturePayload(m);
+        const decision = sync.decideCacheRetentionForModel(m as any, undefined, true);
+        assert.ok(payload, `${label}: pi-ai built no payload`);
+        const wire = hook({ payload }, context(m as unknown as PiModel)) ?? payload;
+        const signals = longSignals(wire);
+        rows.push(`${label}: wire=[${signals.join(", ")}] decision=${decision.reason}`);
+        assert.equal(signals.length > 0, decision.forceLong, rows.at(-1));
+      }
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
+      await rm(tempAgentDir, { recursive: true, force: true });
     }
   });
 });
