@@ -77,7 +77,8 @@ export function getDeepSeekRawUsage(message: unknown): UsageSnapshot | undefined
   // DeepSeek guarantees prompt_tokens = prompt_cache_hit_tokens + prompt_cache_miss_tokens.
   const totalInput = promptTokens ?? cacheRead + (cacheMiss ?? 0);
 
-  return { cacheRead, cacheWrite: 0, totalInput };
+  // A proxy reporting fewer prompt tokens than cached tokens must not yield a >100% hit rate.
+  return { cacheRead, cacheWrite: 0, totalInput: Math.max(totalInput, cacheRead) };
 }
 
 // Raw fallback for OpenAI-family responses that still carry their native usage fields.
@@ -100,7 +101,8 @@ export function getOpenAIRawUsage(message: unknown): UsageSnapshot | undefined {
     usage.inputTokens,
   ) ?? cacheRead + cacheWrite;
 
-  return { cacheRead, cacheWrite, totalInput };
+  // Same floor as getPiNormalizedUsage: prompt_tokens: 0 next to cached tokens is a degenerate proxy report.
+  return { cacheRead, cacheWrite, totalInput: Math.max(totalInput, cacheRead + cacheWrite) };
 }
 
 // Raw fallback for Anthropic/Claude responses that still carry their native usage fields.
@@ -156,7 +158,7 @@ export function getGeminiRawUsage(message: unknown): UsageSnapshot | undefined {
     usage?.promptTokens,
   ) ?? cacheRead;
 
-  return { cacheRead, cacheWrite: 0, totalInput };
+  return { cacheRead, cacheWrite: 0, totalInput: Math.max(totalInput, cacheRead) };
 }
 
 // Try Pi-normalized usage first (always present for messages that went through Pi's

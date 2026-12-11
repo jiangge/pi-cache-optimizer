@@ -2389,8 +2389,10 @@ export default function (pi: ExtensionAPI) {
       recordRecentSample(sk, usage ?? { cacheRead: 0, cacheWrite: 0, totalInput: 0 }, missingFields);
     }
 
-    // A successful stream can omit usage; Pi normalizes that to zeros, not a measured miss.
-    if (!usage || usage.totalInput === 0) {
+    // A successful stream can omit usage; Pi normalizes that to zeros, not a measured miss. Only all three zero
+    // (input, cache read, cache write) counts as missing, matching missingFields above: a response reporting
+    // cache reads with zero input is a measured hit (PR #35).
+    if (!usage || (usage.totalInput === 0 && usage.cacheRead === 0 && usage.cacheWrite === 0)) {
       if (routedModelChanged) schedulePersistCacheStats(ctx);
       return;
     }
