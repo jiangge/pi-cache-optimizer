@@ -56,7 +56,11 @@ function devinStream(variantHas24h: boolean): void {
 }
 
 describe("issue #34: built-in transport api contract", () => {
-  test("PI_BUILT_IN_TRANSPORT_APIS equals the installed pi-ai KnownApi union", async () => {
+  // One-directional (older Pi hosts): every installed KnownApi must be listed; a listed api the host's
+  // pi-ai does not know yet is allowed only when it is newer than that host.
+  const NEWER_THAN_HOST = ["google-interactions"];
+
+  async function installedKnownApis(): Promise<string[]> {
     const require = createRequire(join(process.cwd(), "package.json"));
     let typesPath: string;
     try {
@@ -69,7 +73,19 @@ describe("issue #34: built-in transport api contract", () => {
     assert.ok(match, `KnownApi not found in ${typesPath}`);
     const installed = [...match[1].matchAll(/"([^"]+)"/g)].map((entry) => entry[1]).sort();
     assert.ok(installed.length > 0);
-    assert.deepEqual([...PI_BUILT_IN_TRANSPORT_APIS].sort(), installed);
+    return installed;
+  }
+
+  test("every installed pi-ai KnownApi is in PI_BUILT_IN_TRANSPORT_APIS", async () => {
+    const listed = new Set<string>(PI_BUILT_IN_TRANSPORT_APIS);
+    const missing = (await installedKnownApis()).filter((api) => !listed.has(api));
+    assert.deepEqual(missing, []);
+  });
+
+  test("PI_BUILT_IN_TRANSPORT_APIS lists nothing the host lacks except newer-than-host apis", async () => {
+    const installed = new Set(await installedKnownApis());
+    const extra = PI_BUILT_IN_TRANSPORT_APIS.filter((api) => !installed.has(api));
+    for (const api of extra) assert.ok(NEWER_THAN_HOST.includes(api), `${api} is listed but unknown to the installed pi-ai`);
   });
 
   test("isPiBuiltInTransportApi", () => {
@@ -78,6 +94,60 @@ describe("issue #34: built-in transport api contract", () => {
       assert.equal(isPiBuiltInTransportApi(api), false, String(api));
     }
   });
+});
+
+describe("pi-ai long-retention source contract (src/long-retention.ts mirrors these)", () => {
+  // longRetentionEffect classifies each api by what pi-ai sends under PI_CACHE_RETENTION=long. These markers pin
+  // the pi-ai code it was written against (1.9.x). Older layouts skip instead of failing the older-host matrix.
+  const WIRE_EFFECT_MARKERS: Record<string, string[]> = {
+    "anthropic-messages": ['supportsLongCacheRetention ? "1h"'],
+    "openai-responses": ['ttl: "30m"', '"24h"'],
+    "openai-completions": ["prompt_cache_retention", 'cacheControlFormat !== "anthropic"', 'startsWith("anthropic/")'],
+    "bedrock-converse-stream": ["CacheTTL.ONE_HOUR"],
+    "pi-messages": ["PI_CACHE_RETENTION"],
+  };
+  const NO_EFFECT_APIS = ["azure-openai-responses", "openai-codex-responses", "google-generative-ai", "google-vertex", "google-interactions", "mistral-conversations"];
+
+  async function piAiApiDir(): Promise<{ dir: string; version: string } | undefined> {
+    const require = createRequire(join(process.cwd(), "package.json"));
+    let root: string;
+    try {
+      root = dirname(require.resolve("@earendil-works/pi-ai/package.json"));
+    } catch {
+      root = join(process.cwd(), "node_modules", "@earendil-works", "pi-ai");
+    }
+    try {
+      const { version } = JSON.parse(await readFile(join(root, "package.json"), "utf8")) as { version: string };
+      return { dir: join(root, "dist", "api"), version };
+    } catch {
+      return undefined;
+    }
+  }
+
+  function atLeast19(version: string): boolean {
+    const [major, minor] = version.split(".").map(Number);
+    return major > 1 || (major === 1 && minor >= 9);
+  }
+
+  for (const [api, markers] of Object.entries(WIRE_EFFECT_MARKERS)) {
+    test(`${api} still sends long retention the way longRetentionEffect assumes`, async (t) => {
+      const found = await piAiApiDir();
+      if (!found || !atLeast19(found.version)) return t.skip(`pi-ai ${found?.version ?? "(not found)"} predates the 1.9 layout`);
+      let text: string;
+      try { text = await readFile(join(found.dir, `${api}.js`), "utf8"); } catch { return t.skip(`${api}.js not found in pi-ai ${found.version}`); }
+      for (const marker of markers) assert.ok(text.includes(marker), `${api}.js no longer contains ${marker}`);
+    });
+  }
+
+  for (const api of NO_EFFECT_APIS) {
+    test(`${api} sends no long-retention signal`, async (t) => {
+      const found = await piAiApiDir();
+      if (!found || !atLeast19(found.version)) return t.skip(`pi-ai ${found?.version ?? "(not found)"} predates the 1.9 layout`);
+      let text: string;
+      try { text = await readFile(join(found.dir, `${api}.js`), "utf8"); } catch { return t.skip(`${api}.js not found in pi-ai ${found.version}`); }
+      assert.equal(text.includes('"long"'), false, `${api}.js now references "long"`);
+    });
+  }
 });
 
 describe("issue #34: forced-retention marker and baseline", () => {

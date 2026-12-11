@@ -132,3 +132,15 @@ describe("model family adapter selection", () => {
     }
   });
 });
+
+describe("Pi 1.9 google-interactions (Google AI Ultra)", () => {
+  test("Gemini models on the google-interactions api use the Gemini adapter with Pi-normalized usage", () => {
+    const ultra = { ...model("gemini-4-neon", "google-interactions"), provider: "google-ai-ultra", baseUrl: "https://generativelanguage.googleapis.com" };
+    const adapter = internals.selectAdapterForModel(ultra);
+    assert.equal(adapter?.label, "Gemini cache");
+    const message = { role: "assistant", api: "google-interactions", provider: "google-ai-ultra", model: "gemini-4-neon",
+      usage: { input: 120, output: 5, cacheRead: 80, cacheWrite: 0, totalTokens: 205 } };
+    assert.equal(internals.selectAdapterForAssistantMessage(message, ultra)?.label, "Gemini cache");
+    assert.deepEqual(adapter!.normalizeUsage(message), { cacheRead: 80, cacheWrite: 0, totalInput: 200 });
+  });
+});

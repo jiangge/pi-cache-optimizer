@@ -23,8 +23,10 @@ export const PI_CACHE_OPTIMIZER_FORCED_RETENTION_VALUE = "1";
  * Pi's built-in transports (`KnownApi` in @earendil-works/pi-ai). Only these
  * resolve PI_CACHE_RETENTION the way this extension expects; an extension
  * provider (any other api, e.g. pi-devin's "devin-connect") may read the
- * variable with its own rules and reject `long` (issue #34). Kept in sync with
- * the installed pi-ai by a contract test.
+ * variable with its own rules and reject `long` (issue #34). A contract test
+ * checks that every KnownApi of the installed pi-ai is listed; entries newer
+ * than an older host's pi-ai (`google-interactions`, pi-ai 1.9.0) are allowed
+ * to be missing there.
  */
 export const PI_BUILT_IN_TRANSPORT_APIS = [
   "openai-completions",
@@ -37,6 +39,8 @@ export const PI_BUILT_IN_TRANSPORT_APIS = [
   "google-generative-ai",
   "google-vertex",
   "pi-messages",
+  // pi-ai 1.9.0+ (Google AI Ultra). Sends no long-retention signal.
+  "google-interactions",
 ] as const;
 
 const PI_BUILT_IN_TRANSPORT_API_SET: ReadonlySet<string> = new Set(PI_BUILT_IN_TRANSPORT_APIS);
