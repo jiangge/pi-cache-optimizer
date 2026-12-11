@@ -236,6 +236,8 @@ Notes:
 
 The extension asks Pi for long prompt-cache retention by setting `PI_CACHE_RETENTION=long`, but only while the model about to be used runs on one of Pi's built-in transports (the `KnownApi` ids: `openai-completions`, `openai-responses`, `azure-openai-responses`, `openai-codex-responses`, `anthropic-messages`, `bedrock-converse-stream`, `google-generative-ai`, `google-vertex`, `mistral-conversations`, `pi-messages`). Custom `models.json` providers and proxies that use these ids count as built-in. A provider registered by another extension with its own api id (for example pi-devin's `devin-connect`) may read `PI_CACHE_RETENTION` with its own rules — pi-devin refuses `long` for models whose catalog retention is not 24h (#34) — so for those the variable is put back to whatever it was when Pi started (unset, `short`, or any other value). The value is re-synced on `session_start`, `model_select`, `before_agent_start`, `turn_start`, `before_provider_headers`, and `/cache-optimizer enable|disable`. A `PI_CACHE_RETENTION=long` you set yourself is never removed, even for extension providers; `/cache-optimizer doctor` then warns that the provider may reject it. Otherwise doctor shows `long retention: not forced for extension provider api <api>`.
 
+If a built-in model declares only `promptCache.short`, the extension also leaves the startup retention setting in effect. Otherwise forcing `long` would make Pi look up a lifetime the model does not declare and skip warming.
+
 Whenever the extension forces `long` it also sets `PI_CACHE_OPTIMIZER_FORCED_RETENTION=1`. A child Pi process that inherits both treats the inherited `long` as unset rather than as your own setting. To keep your own `long` in such a child, also unset the marker: `env -u PI_CACHE_OPTIMIZER_FORCED_RETENTION PI_CACHE_RETENTION=long pi`.
 
 Known limits:
@@ -429,6 +431,8 @@ Example footer:
 ```
 
 The leading `· ` is owned by this extension and separates its status from statuses published by other extensions in the same footer. It is present for normal, disabled, router-restored, and warning-suffixed statuses. The compact footer format is `<label> <hit requests>/<total requests>·<cached input tokens>/<total input tokens> <token hit rate>`; token hit rate keeps one decimal place and the footer omits the redundant `tok` suffix. `/cache-optimizer stats` lists detailed current-session models; `/cache-optimizer stats all` lists all local models and includes compact summaries such as `4/5·0.66M/0.84M 78.7%`. Some adapters may also append `·write <tokens>`, and runtime diagnostics may append `⚠️ compat` or `⚠️ integrity`.
+
+Successful responses with no measurable prompt usage (missing usage or zero input, cache-read and cache-write tokens) are reported as missing in recent diagnostics and excluded from new request counts. A response with measured input but no cache read still counts as a miss. Existing counters are not recalculated.
 
 Supported footer labels include: DS, Claude, OpenAI, Gemini, Kimi, Qwen, GLM, MiniMax, Mimo, Hunyuan, Mistral, Grok, Llama, Nemotron, Cohere, Yi, Doubao, ERNIE, Baichuan, StepFun, Spark, InternLM, Gemma, Phi, Jamba, Solar, Sonar, Nova, Reka, Falcon, DBRX, MPT, StableLM, Aquila, EXAONE, HyperCLOVA, Luminous, Hermes, Granite, Arctic, Pangu, SenseNova, Zhinao, MiniCPM, XVERSE, Orion, OpenChat, Vicuna, Wizard, Zephyr, Dolphin, OpenOrca, Starling, BLOOM, RWKV, and Aya.
 

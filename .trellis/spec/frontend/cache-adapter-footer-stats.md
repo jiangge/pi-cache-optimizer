@@ -1122,8 +1122,7 @@ Key properties:
 * `Working directory: ...` line.
 * `Line count: N / NNNN` line.
 
-The remaining fields are stable within a session. Called in
-`before_agent_start` before skills compression. This strip accounts for the
+On a structured host, edit the overview in its owning prompt input, without returning a forced prompt that would shadow later section edits. Keep the string path for legacy hosts and already-forced prompts. This strip accounts for the
 whole measured prefix-stability gain of the prompt rewrite. No opt-out
 besides `PI_CACHE_OPTIMIZER_NO_PROMPT_REWRITE=1`.
 
@@ -1297,7 +1296,7 @@ automatically write `headers.User-Agent` because the correct value is provider/W
 
 Shows the active model's stats bucket (`provider/modelId`), today's request counters
 (hit/total), cached input tokens vs total input tokens, hit rate percentage, and
-recent trend summaries (last 10 and last 30 samples):
+recent trend summaries (last 10 and last 30 samples). Successful samples with no measurable prompt tokens stay in the missing-usage diagnostic, not the hit-rate denominator or new persisted request counts:
 
 ```text
 Model key: otokapi/gpt-5.5

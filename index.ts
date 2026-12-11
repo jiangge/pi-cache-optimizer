@@ -26,7 +26,7 @@ import { LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_BASELINE_SYMBOL, PI_CACH
 import { decideCacheRetentionForModel, describeCacheRetentionSyncForDoctor, syncCacheRetentionEnvForModel } from "./src/retention-sync.ts";
 import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
-import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
+import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
 import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
 import { PI_CACHE_HINTS_SYMBOL, PI_ROUTING_REGISTRY_SYMBOL, type PiCacheHintsInput, type PiCacheHintsOutput, applyConfiguredTransportToModel, canRewriteNativeVirtualPrompt, describeNativeVirtualRouteNote, ensureRoutingRegistry, findModelInRegistry, findNativeVirtualDispatches, getProtocolGlobal, getProviderPayloadModelId, getRoutingRegistry, hashSessionId, installCacheHintsService, nativeVirtualDispatchFromMessage, nativeVirtualDispatchToModel, parseRouteSnapshot, resolveActiveRouteSnapshot, resolveNativeVirtualRequestModel, resolveNativeVirtualRouteModel, resolveRouteModel, routeSnapshotToPiModel, sessionHashFromContext } from "./src/routing.ts";
 import { CONFIG_RECEIPT_PATH, applyPromptCacheKeyConfigFix, configReceiptBackupPath, parsePromptCacheKeyConfigReceipt, rollbackPromptCacheKeyConfig, writePromptCacheKeyConfigReceipt } from "./src/prompt-cache-key-config.ts";
@@ -1935,19 +1935,18 @@ export default function (pi: ExtensionAPI) {
     // compressSkillsViaSection); the string path below is the fallback.
     const skillsViaSection = codexSkillCompressionBypass ? false : compressSkillsViaSection(event);
 
-    // Strip per-turn churn from <session-overview>.
-    // Removing RECENT COMMITS, Working directory status, and
-    // Journal line count makes more of the session-overview stable
-    // across turns, which DeepSeek's prefix cache can then retain.
-    // This edit has no section to target, so a changed prompt is returned
-    // as a forced prompt.
-    const strippedPrompt = stripSessionOverviewChurn(event.systemPrompt);
+    const options = event.systemPromptOptions;
+    const structured = !!options?.sections && options.forceSystemPrompt === undefined;
+    // A forced string shadows later sections. On a structured host edit the owning inputs instead.
+    if (structured && event.systemPrompt.includes("<session-overview>")) stripSessionOverviewFromOptions(options);
+    const prompt = event.systemPrompt;
+    const strippedPrompt = structured ? prompt : stripSessionOverviewChurn(prompt);
 
     // Fallback skill compression: substitute the verbose block in the string
     // (Pi < 0.86, or a forced prompt from an earlier handler). Deterministic from the same `event.systemPromptOptions.skills`,
     // so cache stability is unchanged. No-op if opted out, below
     // SKILL_COMPRESSION_MIN_COUNT, or if pi emitted a format we don't recognize.
-    const compressedPrompt = codexSkillCompressionBypass
+    const compressedPrompt = codexSkillCompressionBypass || structured
       ? strippedPrompt
       : compressSkillsInSystemPrompt(
           strippedPrompt,
@@ -1964,8 +1963,8 @@ export default function (pi: ExtensionAPI) {
           ? { applied: "string", visibleSkills, at: Date.now() }
           : { applied: false, reason: explainSkillCompressionSkip(strippedPrompt, event.systemPromptOptions), visibleSkills, at: Date.now() },
     );
-    const changed = compressedPrompt !== event.systemPrompt && compressedPrompt.trim().length > 0;
-    const finalPrompt = changed ? compressedPrompt : event.systemPrompt;
+    const changed = compressedPrompt !== prompt && compressedPrompt.trim().length > 0;
+    const finalPrompt = changed ? compressedPrompt : prompt;
 
     // Responses family (codex-responses, responses, azure-responses): Pi owns the
     // prompt_cache_key there and no cache hint is published for router consumers.
@@ -2409,7 +2408,8 @@ export default function (pi: ExtensionAPI) {
       recordRecentSample(sk, usage ?? { cacheRead: 0, cacheWrite: 0, totalInput: 0 }, missingFields);
     }
 
-    if (!usage) {
+    // A successful stream can omit usage; Pi normalizes that to zeros, not a measured miss.
+    if (!usage || usage.totalInput === 0) {
       if (routedModelChanged) schedulePersistCacheStats(ctx);
       return;
     }

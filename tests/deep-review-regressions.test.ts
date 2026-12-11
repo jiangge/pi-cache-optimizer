@@ -108,6 +108,25 @@ function assistant(provider: string, id: string, input = 100, responseModel?: st
   return { role: "assistant", provider, model: id, ...(responseModel ? { responseModel } : {}), api: "openai-completions", stopReason: "stop", usage: { input, output: 1, cacheRead: 0, cacheWrite: 0 } };
 }
 
+test("zero-input usage is unknown, while a measured cache miss still counts", async () => {
+  await withExtension(async (h) => {
+    const empty = assistant("proxy", "gpt-a", 0);
+    await h.hook("message_end", { message: empty });
+    await h.command("doctor");
+    assert.match(h.notices.at(-1) ?? "", /1\/1 recent responses had missing\/empty usage/);
+
+    const hit = assistant("proxy", "gpt-a", 0);
+    hit.usage.cacheRead = 80;
+    await h.hook("message_end", { message: hit });
+    await h.hook("message_end", { message: assistant("proxy", "gpt-a", 20) });
+    const stats = (await h.persistedModels())["proxy/gpt-a"].stats;
+    assert.deepEqual([stats.hitRequests, stats.totalRequests, stats.cachedInputTokens, stats.totalInputTokens], [1, 2, 80, 100]);
+    const unknown = { timestamp: 0, hit: false, cachedInputTokens: 0, cacheWriteInputTokens: 0, totalInputTokens: 0, missingUsageFields: true };
+    assert.match(h.I.formatRecentTrendSummary([unknown], 10), /N\/A hits.*1 missing usage/);
+    assert.match(h.I.formatRecentTrendSummary([unknown, { ...unknown, hit: true, cachedInputTokens: 80, totalInputTokens: 80, missingUsageFields: false }], 10), /1\/1 hits.*1 missing usage/);
+  });
+});
+
 test("session footer retains yesterday across reload while daily commands stay daily", async (t) => {
   t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 8, 20, 12).getTime() });
   await withExtension(async (h) => {
