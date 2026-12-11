@@ -25,7 +25,7 @@ import { type FixSuggestion } from "./fix-types.ts";
 import { type ProviderRequestState } from "./request-state.ts";
 import { type CacheStats, type ShardAggregate } from "./stats-store.ts";
 import { type CacheUsageSample } from "./stats-report.ts";
-import { describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
+import { describeOverviewStripOutcome, describeSkillCompressionOutcome } from "./prompt-rewrite.ts";
 import { describePromptCacheRetentionDecision, getLastPromptCacheRetentionDecision, LONG_CACHE_RETENTION_VALUE, PI_CACHE_RETENTION_ENV } from "./retention.ts";
 import { buildCacheWarmingDiagnosis, type CacheWarmingSetting } from "./cache-warming.ts";
 import { type WarmingTierInfo, describeCacheRetentionSyncForDoctor, describeWarmingTier, syncCacheRetentionEnvForModel } from "./retention-sync.ts";
@@ -145,7 +145,7 @@ export function createCacheOptimizerCommandHandler(runtime: CommandRuntime) {
         const kimiBaseUrlLines = buildKimiBaseUrlDoctorLines(model);
         const modelsJsonLintLines = buildModelsJsonLintDoctorLines();
         const retentionLines = describeCacheRetentionSyncForDoctor(selectedModel, cmdCtx);
-        const fullDiagnosis = [routeNote, diagnosis, ...retentionLines, kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
+        const fullDiagnosis = [routeNote, diagnosis, ...retentionLines, kimiBaseUrlLines.length > 0 ? kimiBaseUrlLines.join("\n") : undefined, modelsJsonLintLines.length > 0 ? modelsJsonLintLines.join("\n") : undefined, describeSkillCompressionOutcome(), describeOverviewStripOutcome(), describePromptCacheRetentionDecision(getLastPromptCacheRetentionDecision()), ...warmingLines, ...lowHitLines].filter((line) => line !== undefined).join("\n");
         cmdCtx.ui.notify(fullDiagnosis, "info");
       } else if (subcommand === "stats") {
         const aggregate = await refreshShardAggregate();

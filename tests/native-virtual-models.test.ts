@@ -929,6 +929,92 @@ describe("native virtual model hooks", () => {
       assert.equal(file.content, embedded, "the original context file stays unchanged");
     });
 
+    describe("session overview per input and residual blocks (PR #35 follow-up, L2)", () => {
+      const body = "Working directory: volatile\n## RECENT COMMITS\nabc123 commit\n## ACTIVE TASKS\nkeep task";
+      const block = `<session-overview>\n${body}\n</session-overview>`;
+      const cases: Array<[string, Record<string, unknown>]> = [
+        ["customPrompt", { customPrompt: `base\n${block}` }],
+        ["appendSystemPrompt", { appendSystemPrompt: block }],
+        ["contextFiles", { contextFiles: [{ path: "/repo/AGENTS.md", content: block }] }],
+        ["sections.session-overview", { sections: { "session-overview": body } }],
+        ["another custom section", { sections: { trellis: block } }],
+      ];
+      for (const [label, extra] of cases) {
+        test(`strips the overview in ${label} without a forced prompt`, async () => {
+          const pi = await loadPi();
+          const { hooks } = setup();
+          const { event } = piEvent(pi, extra);
+          assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {}, "no forced prompt");
+          assert.doesNotMatch(event.systemPrompt, /volatile|RECENT COMMITS|abc123/);
+          assert.match(event.systemPrompt, /keep task/);
+          assert.equal(t.getLastOverviewStripOutcome(), undefined);
+          assert.equal(t.describeOverviewStripOutcome(), undefined);
+        });
+      }
+
+      test("an overview in promptGuidelines stays, no forced prompt, doctor shows the residual", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const { options, event } = piEvent(pi, { promptGuidelines: [block] });
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {}, "no forced prompt");
+        assert.deepEqual(options.promptGuidelines, [block], "promptGuidelines are not edited");
+        assert.equal(t.getLastOverviewStripOutcome()?.residual, 1);
+        assert.equal(t.describeOverviewStripOutcome(),
+          "Session overview: 1 block(s) still carry churn; they come from an input the extension does not edit (e.g. promptGuidelines)");
+      });
+
+      test("two overviews where only the second is unstripped count as one residual (L-4)", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        // The tools section (a clean block in a tool snippet) renders before the rules (the churned block).
+        const clean = "<session-overview>\n## ACTIVE TASKS\nkeep task\n</session-overview>";
+        const { event } = piEvent(pi, { toolSnippets: { read: `Read files. ${clean}` }, promptGuidelines: [block] });
+        await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3")));
+        assert.equal(event.systemPrompt.split("<session-overview>").length - 1, 2);
+        assert.ok(event.systemPrompt.indexOf(clean) < event.systemPrompt.indexOf("volatile"), "the clean block comes first");
+        assert.equal(t.stripSessionOverviewChurn(event.systemPrompt), event.systemPrompt, "a first-block-only check sees nothing");
+        assert.equal(t.countUnstrippedOverviews(event.systemPrompt), 1);
+        assert.equal(t.getLastOverviewStripOutcome()?.residual, 1);
+        // The next build without residual churn clears the doctor line.
+        const next = piEvent(pi, { customPrompt: `base\n${block}` });
+        await hooks.get("before_agent_start")!(next.event, context(physical("proxy", "kimi-k3")));
+        assert.equal(t.describeOverviewStripOutcome(), undefined);
+      });
+    });
+
+    describe("Pi 1.9 sections added after this handler (codemode, mcp_servers, model)", () => {
+      test("a later codemode/MCP handler's sections survive with compressed skills and a stripped overview", async () => {
+        const pi = await loadPi();
+        const { hooks } = setup();
+        const overview = "<session-overview>\nWorking directory: volatile\n## ACTIVE TASKS\nkeep task\n</session-overview>";
+        const { options, event } = piEvent(pi, { appendSystemPrompt: overview });
+        const result = await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3")));
+        assert.deepEqual(result, {}, "no forced prompt, so later sections are not shadowed");
+        // Built-in extensions (Pi 1.9 codemode, mcp) load after package extensions and run later in the chain.
+        options.sections.codemode = "tool catalog";
+        options.sections.mcp_servers = "server list";
+        const final = event.systemPrompt;
+        assert.match(final, /<codemode>\ntool catalog\n<\/codemode>/);
+        assert.match(final, /<mcp_servers>\nserver list\n<\/mcp_servers>/);
+        assert.ok(final.includes(t.formatSkillsForPromptCompressed(skills as any).trim()));
+        assert.ok(!final.includes("<available_skills>"));
+        assert.doesNotMatch(final, /volatile/);
+      });
+
+      test("Pi's model section renders between skills and cwd and compression stays a section edit", async (tc) => {
+        const pi = await loadPi();
+        const probe = pi.buildSystemPromptSections({ cwd: "/repo", model: { id: "m", name: "m", provider: "p" } } as any) as Record<string, string>;
+        if (probe.model === undefined) return tc.skip("this Pi host has no model prompt section (Pi < 1.9)");
+        const { hooks } = setup();
+        const { event } = piEvent(pi, { model: { id: "kimi-k3", name: "Kimi K3", provider: "proxy" } });
+        assert.deepEqual(await hooks.get("before_agent_start")!(event, context(physical("proxy", "kimi-k3"))), {});
+        assert.equal(t.getLastSkillCompressionOutcome()?.applied, "section");
+        const final = event.systemPrompt;
+        assert.ok(final.indexOf("<skills>") < final.indexOf("<model>") && final.indexOf("<model>") < final.indexOf("<cwd>"));
+        assert.ok(!final.includes("<available_skills>"));
+      });
+    });
+
     test("a handler that runs later still sees, and can edit, the sections", async () => {
       const pi = await loadPi();
       const { hooks } = setup();

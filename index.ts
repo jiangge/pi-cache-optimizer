@@ -27,7 +27,7 @@ import { decideCacheRetentionForModel, describeCacheRetentionSyncForDoctor, sync
 import { hasExplicitLongRetentionOptIn, promptCacheRetentionGateInputFor } from "./src/long-retention.ts";
 import { isRuntimeOptimizerEnabled, isZeroPriceWarmingEnabled, setRuntimeOptimizerEnabled } from "./src/config.ts";
 import { compareToolOrderEntries, getToolNameForPayload, isKnownToolOrderApi, isToolOrderingEligibleModel, isVerifiedToolForApi, normalizeToolsInPayload, sortToolsInPayload } from "./src/tool-ordering.ts";
-import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, compressSkillsViaSectionDetailed, locateUneditableSkillList, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
+import { SKILL_COMPRESSION_MIN_COUNT, SKILL_PATH_RULE_WORDINGS, compressSkillsInSystemPrompt, compressSkillsViaSection, compressSkillsViaSectionDetailed, locateUneditableSkillList, formatSkillsForPrompt, formatSkillsForPromptCompressed, stripSessionOverviewChurn, stripSessionOverviewFromOptions, countUnstrippedOverviews, recordOverviewStripOutcome, getLastOverviewStripOutcome, describeOverviewStripOutcome, explainSkillCompressionSkip, recordSkillCompressionOutcome, getLastSkillCompressionOutcome, describeSkillCompressionOutcome } from "./src/prompt-rewrite.ts";
 import { addEffectiveSessionAffinityHeaders, addOpenAIPromptCacheKey, clampPromptCacheKey, collectAnthropicCacheControlsInWireOrder, downgradeAnthropicLongCacheControls, getEffectiveCompatValueSource, getPromptCacheKeyMode, isPromptCacheKeyDisabledInModelsJson, hasAnthropicCacheTtlOrderError, hasEffectivePromptCacheKey, isPromptCacheKeyOmittedForModel, normalizeAnthropicCacheControlTtlOrder, omitOpenAIPromptCacheKeys, shouldInjectOpenAIPromptCacheKeyForModel, withAnthropicCacheTtlRepair, withoutPromptCacheRetention, derivePromptCacheKey } from "./src/request-payload.ts";
 import { PI_CACHE_HINTS_SYMBOL, PI_ROUTING_REGISTRY_SYMBOL, type PiCacheHintsInput, type PiCacheHintsOutput, applyConfiguredTransportToModel, canRewriteNativeVirtualPrompt, describeNativeVirtualRouteNote, ensureRoutingRegistry, findModelInRegistry, findNativeVirtualDispatches, getProtocolGlobal, getProviderPayloadModelId, getRoutingRegistry, hashSessionId, installCacheHintsService, nativeVirtualDispatchFromMessage, nativeVirtualDispatchToModel, parseRouteSnapshot, resolveActiveRouteSnapshot, resolveNativeVirtualRequestModel, resolveNativeVirtualRouteModel, resolveRouteModel, routeSnapshotToPiModel, sessionHashFromContext } from "./src/routing.ts";
 import { CONFIG_RECEIPT_PATH, applyPromptCacheKeyConfigFix, configReceiptBackupPath, parsePromptCacheKeyConfigReceipt, rollbackPromptCacheKeyConfig, writePromptCacheKeyConfigReceipt } from "./src/prompt-cache-key-config.ts";
@@ -171,7 +171,11 @@ export const __internals_for_tests = {
   SKILL_COMPRESSION_MIN_COUNT,
   SKILL_PATH_RULE_WORDINGS,
   compressSkillsViaSection,
+  compressSkillsViaSectionDetailed,
   explainSkillCompressionSkip,
+  countUnstrippedOverviews,
+  getLastOverviewStripOutcome,
+  describeOverviewStripOutcome,
   NO_PROMPT_REWRITE_ENV,
   isEnabledEnv,
   featureEnabled,
@@ -1857,6 +1861,7 @@ export default function (pi: ExtensionAPI) {
     // First, so the cache hint below publishes the retention this request uses.
     syncCacheRetentionEnvForModel(_ctx.model, _ctx);
     latestCacheHint = undefined;
+    recordOverviewStripOutcome(undefined);
     // Clear the legacy global before any bypass/disable early return. A valid
     // rewrite path republishes the current session key below; otherwise callers
     // must not observe a stale key from the previously selected model/route.
@@ -1912,7 +1917,12 @@ export default function (pi: ExtensionAPI) {
     const options = event.systemPromptOptions;
     const structured = !!options?.sections && options.forceSystemPrompt === undefined;
     // A forced string shadows later sections. On a structured host edit the owning inputs instead.
-    if (structured && event.systemPrompt.includes("<session-overview>")) stripSessionOverviewFromOptions(options);
+    if (structured && event.systemPrompt.includes("<session-overview>")) {
+      stripSessionOverviewFromOptions(options);
+      // No forced-prompt fallback for a block in an input not edited here (it would drop later sections); doctor says so.
+      const residual = countUnstrippedOverviews(event.systemPrompt);
+      if (residual > 0) recordOverviewStripOutcome({ residual, at: Date.now() });
+    }
     const prompt = event.systemPrompt;
     const strippedPrompt = structured ? prompt : stripSessionOverviewChurn(prompt);
 

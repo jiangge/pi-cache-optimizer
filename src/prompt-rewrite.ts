@@ -425,6 +425,50 @@ export function stripSessionOverviewFromOptions(options: BuildSystemPromptOption
 }
 
 /**
+ * How many `<session-overview>` blocks in `prompt` still carry churn that stripOverviewBody would remove. Counts
+ * every block (stripSessionOverviewChurn handles only the first), so a clean block before an unstripped one does
+ * not hide it.
+ */
+export function countUnstrippedOverviews(prompt: string): number {
+  const startTag = "<session-overview>";
+  const endTag = "</session-overview>";
+  let count = 0;
+  let from = 0;
+  for (;;) {
+    const startIdx = prompt.indexOf(startTag, from);
+    if (startIdx === -1) return count;
+    const bodyStart = startIdx + startTag.length;
+    const endIdx = prompt.indexOf(endTag, bodyStart);
+    if (endIdx === -1) return count;
+    const inner = prompt.slice(bodyStart, endIdx);
+    if (stripOverviewBody(inner) !== inner) count++;
+    from = endIdx + endTag.length;
+  }
+}
+
+/**
+ * Session-overview blocks left with churn after the structured strip (they sit in an input the extension does not
+ * edit, e.g. promptGuidelines). Process-local, for `/cache-optimizer doctor`; nothing is persisted.
+ */
+export type OverviewStripOutcome = { residual: number; at: number };
+
+let lastOverviewStripOutcome: OverviewStripOutcome | undefined;
+
+export function recordOverviewStripOutcome(outcome: OverviewStripOutcome | undefined): void {
+  lastOverviewStripOutcome = outcome;
+}
+
+export function getLastOverviewStripOutcome(): OverviewStripOutcome | undefined {
+  return lastOverviewStripOutcome;
+}
+
+/** One doctor line when the latest prompt build left session-overview churn behind; otherwise undefined. */
+export function describeOverviewStripOutcome(outcome: OverviewStripOutcome | undefined = lastOverviewStripOutcome): string | undefined {
+  if (!outcome || outcome.residual <= 0) return undefined;
+  return `Session overview: ${outcome.residual} block(s) still carry churn; they come from an input the extension does not edit (e.g. promptGuidelines)`;
+}
+
+/**
  * What happened to the skill list on the most recent prompt build. Compression no-ops silently by design when
  * Pi's text is not recognised, which once hid a regression for two weeks (Pi 0.86 changed how the block is
  * assembled); `/cache-optimizer doctor` shows this so that state is visible.
