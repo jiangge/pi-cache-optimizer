@@ -1873,9 +1873,14 @@ export default function (pi: ExtensionAPI) {
 
     // The edits below are in-place: Pi's section order is never changed. Pi >= 0.86
     // already assembles sections from stable to variable (preamble, tools, rules,
-    // docs, project context, skills, cwd), so lifting content to the front would
-    // only produce empty section shells and move the identity text away from the
-    // start; measured prefix stability was identical with and without it.
+    // docs, addendum, project context, skills, model (Pi 1.9+), cwd, then custom
+    // sections such as Pi 1.9's codemode and mcp_servers, which built-in extensions
+    // add after this handler), so lifting content to the front would only produce
+    // empty section shells and move the identity text away from the start; measured
+    // prefix stability was identical with and without it. On a structured host no
+    // forced prompt is returned: it would replace every system message and drop
+    // those later sections. Pi overwrites the `model` option after the hooks, so
+    // event.systemPrompt (and the cache hint built from it) can name a stale model.
     const model = routedModel ?? _ctx.model;
     // Pi 0.99+ native virtual selections pick the physical model per request,
     // after this system prompt is built, so the API cannot be decided here.

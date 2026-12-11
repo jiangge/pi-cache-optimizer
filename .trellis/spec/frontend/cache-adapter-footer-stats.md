@@ -144,7 +144,8 @@ being massaged. Do NOT special-case-bump these counters.
 * Pi 0.82+ core treats this transport like other OpenAI completions channels and
   may generate a session `prompt_cache_key`. The extension MUST preserve an
   existing key and MAY add its same session-id fallback when the key is absent.
-* `prompt_cache_retention` follows the normal safety gate: official OpenAI keeps
+* `prompt_cache_retention` follows the normal safety gate (input built only by
+  `promptCacheRetentionGateInputFor` in `src/long-retention.ts`): official OpenAI keeps
   it; a third-party/built-in llama channel keeps it only when the effective
   explicit `supportsLongCacheRetention` value in `models.json` is `true`.
   Resolution MUST follow Pi precedence: `modelOverrides[modelId].compat`, then
@@ -318,7 +319,54 @@ signal. Other 400 errors MUST NOT activate this fallback: a generic `bad request
 that only says the parameter value or combination is invalid is not proof that the
 parameter itself is unsupported. This extension does not write
 `prompt_cache_retention` directly; it requests `PI_CACHE_RETENTION=long`, and Pi
-may send the parameter when compat says long retention is supported.
+may send the parameter when compat says long retention is supported. The gate's
+input is built only by `promptCacheRetentionGateInputFor` (`src/long-retention.ts`),
+which the short-only retention decision below also uses.
+
+#### Long retention for short-only models (`src/long-retention.ts`, `src/retention-sync.ts`)
+
+`PI_CACHE_RETENTION=long` is forced only for Pi built-in transports (issue #34).
+A model that declares only `promptCache.short` is restored to the startup value
+(reason `short-only`, so Pi warms it at the short tier) unless the optimizer's
+long retention still reaches the provider (`longRetentionEffect`, pi-ai 1.9.x).
+Then long stays forced (reason `short-only-long-effective`) and doctor says that
+warming needs a documented `promptCache.long`.
+
+| api | Effective when the optimizer forces `long` | Pi-read compat flag |
+|---|---|---|
+| `anthropic-messages` | `cache_control.ttl:"1h"` unless `supportsLongCacheRetention: false` | runtime `compat.supportsLongCacheRetention` |
+| `bedrock-converse-stream` | cachePoint `ttl: ONE_HOUR`, always | none |
+| `pi-messages` | Radius `long`, always | none |
+| `openai-completions` | compat `false` → no effect; Anthropic cache format (explicit `cacheControlFormat` or Pi's `openrouter` + `anthropic/` detection) → 1h TTL; otherwise only if the gate keeps `prompt_cache_retention` (official OpenAI or explicit opt-in) | runtime compat |
+| `openai-responses` | compat `false` → no effect; `supportsExplicitPromptCacheMode: true` → `prompt_cache_options.ttl:"30m"`; otherwise gate as above | runtime compat |
+| every other api (`azure-openai-responses`, `openai-codex-responses`, `google-*`, `google-interactions`, `mistral-conversations`, extension apis) | no effect | — |
+
+Rules:
+
+* Shared gate predicate: the 24h path MUST be decided by
+  `decidePromptCacheRetention(promptCacheRetentionGateInputFor(model, { providerRejected: false, userRequestedLong: false }))`,
+  the same input the request gate uses. A test asserts gate `keep` ⇔ effect
+  `openai-24h-*`, and an end-to-end test asserts "any long-retention signal on
+  the wire after the hook" ⇔ "the short-only decision forces long".
+* Flags Pi reads only from the runtime model (`supportsLongCacheRetention` on
+  Anthropic/Completions/Responses, `cacheControlFormat`,
+  `supportsExplicitPromptCacheMode`) are read from `model.compat`; the gate's
+  opt-in keeps the models.json-first precedence.
+* Known benign mismatches (classified effective, Pi sends nothing long; they
+  fail toward "forced long without warming", the v2.10.12 behaviour) MUST NOT be
+  mirrored in code: an explicit Anthropic cache format on a host where Pi detects
+  `supportsLongCacheRetention: false` (Together, Cloudflare, NVIDIA, Ant Ling);
+  Bedrock models without prompt caching; official OpenAI Responses with ChatGPT
+  sign-in (non-`sk-` key).
+* Models with no `promptCache`, with both tiers, and native virtual selections
+  keep forcing `long`. A user-set `long` is never removed.
+* `/cache-optimizer fix prompt-cache` and doctor: when `long` is only the
+  optimizer's default, has no effect, and the model declares no `long`, they
+  write/offer `{"short":300}` (declaring `short` switches the model to short
+  retention). A `long` lifetime is never written or suggested where long has no
+  effect. A user-set `long`, effective `long`, and native virtual selections keep
+  the refusal for apis without a documented long lifetime. Doctor warns when
+  `promptCache.long` is declared but long has no effect.
 
 This warning is advisory only and MUST NOT mutate the user's `models.json`.
 
@@ -764,7 +812,9 @@ and never moves content between Pi's prompt sections. Two edits exist:
 An earlier version also lifted "stable" content (AGENTS.md, guidelines, the
 skills block) to the front of the prompt (`optimizeSystemPrompt`). It was
 removed because Pi >= 0.86 already assembles sections from stable to
-variable (preamble, tools, rules, docs, project context, skills, cwd), a
+variable (preamble, tools, rules, docs, addendum, project context, skills,
+`model` (Pi 1.9+), cwd, then custom sections such as Pi 1.9's `codemode` and
+`mcp_servers`, which built-in extensions add after this hook), a
 4-turn real Pi 1.0 workload measured identical prefix stability with and
 without the lift (97.45 % both), and the lift left empty `<skills>` /
 `<project_instructions>` shells and pushed the identity text ~18 KB down.
@@ -785,6 +835,12 @@ without the lift (97.45 % both), and the lift left empty `<skills>` /
 * Responses-family APIs (`openai-codex-responses`, `openai-responses`,
   `azure-openai-responses`) receive the same in-place edits but no cache hint
   is published for router consumers.
+* On a structured host (sections present, no `forceSystemPrompt`) the hook MUST
+  NOT return `systemPrompt`: a forced prompt replaces every system message and
+  drops sections added later in the run (Pi 1.9 `codemode`, which is the tool
+  catalog under `inlineBudget: 0`, and `mcp_servers`). Edit the owning inputs
+  instead. Pi overwrites the `model` option after the hooks, so the prompt seen
+  in `before_agent_start` can name a stale model.
 
 ## Native virtual models (Pi 0.99+)
 
@@ -967,6 +1023,7 @@ type PiCacheHintsV1 = {
 * `pi-cache-optimizer` MUST NOT import router packages or read router-specific config files. Routers MUST NOT import this package; both sides use optional symbol discovery.
 * When resolving a route snapshot, first look up the full Pi model in `ctx.modelRegistry.find(provider, modelId)` / available model lists so `api`, `baseUrl`, and merged `compat` are preserved. Use snapshot fields only as fallback.
 * The cache hints service MUST be query-scoped and disabled when runtime optimizer or prompt rewrite is disabled. It MUST NOT overwrite an existing request-level `prompt_cache_key` / `promptCacheKey`.
+* `cacheRetention: "long"` follows the per-model `PI_CACHE_RETENTION` decision (absent for extension-provider apis and for short-only models where long has no effect). `systemPrompt` is the prompt as rendered when this extension's `before_agent_start` ran; it may lack later sections (codemode, MCP servers) and Pi's per-request `model` line.
 * Temporary legacy globals such as `__piCacheOptimizerRouter` are migration shims only; new integrations should use the versioned symbols.
 
 ### 4. Validation & Error Matrix
@@ -1105,10 +1162,18 @@ Key properties:
   records and sends the changed section normally and later handlers' section
   edits are not discarded. Returning `systemPrompt` would set Pi's
   `forceSystemPrompt`, which replaces the whole leading system message and
-  ignores sections. The section edit is kept only if Pi's re-rendered prompt
-  contains the compressed list and no longer the verbose one; otherwise it is
-  reverted. The string substitution is the fallback for Pi < 0.86 and for a
-  prompt already forced by an earlier handler (e.g. Trellis).
+  ignores sections. Every editable input holding a verbose copy is compressed
+  too: `customPrompt`, `appendSystemPrompt`, context files (as new
+  shallow-copied entries, never mutated in place) and custom string sections;
+  Pi's own `skills` section is overridden only when that removes a verbose copy
+  (no `<skills>` section is added where Pi renders none). All inputs are
+  snapshotted and rolled back together. The edit is kept only if Pi's
+  re-rendered prompt contains the compressed list and got shorter; a copy left
+  in an input the extension does not edit (prompt guidelines, tool snippets, a
+  skill description) is a partial success that doctor reports, and doctor names
+  that input when nothing could be applied. The string substitution is the
+  fallback only for Pi < 0.86 and for a prompt already forced by an earlier
+  handler; it never runs on a structured host.
 * **Measured**: ~30 % smaller skills block (54 skills, real paths), about
   1.8k tokens per uncached request. Skill choice and read paths were
   identical to Pi's XML list on `openai-codex/gpt-6-luna` (32 trials).
@@ -1124,7 +1189,11 @@ Key properties:
 
 On a structured host, edit the overview in its owning prompt input, without returning a forced prompt that would shadow later section edits. Keep the string path for legacy hosts and already-forced prompts. This strip accounts for the
 whole measured prefix-stability gain of the prompt rewrite. No opt-out
-besides `PI_CACHE_OPTIMIZER_NO_PROMPT_REWRITE=1`.
+besides `PI_CACHE_OPTIMIZER_NO_PROMPT_REWRITE=1`. A block in an input the
+extension does not edit (e.g. `promptGuidelines`) is not stripped and never
+triggers a forced prompt; every remaining block with churn is counted
+(`countUnstrippedOverviews`, not only the first) into one process-local value
+that doctor shows as one line. Nothing is persisted.
 
 ## Opt-in deterministic tool ordering
 
